@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -12,6 +13,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+import json5
+
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
@@ -19,7 +22,9 @@ from recycle_delete import safe_delete as _safe_delete
 
 OutputSink = Callable[[str, bool], None]
 
-PRESET_DIR = Path(__file__).resolve().parent
+VIDEO_ENCODERS = {"nvenc_h265": "H.265 (NVEnc)", "x265": "H.265 (x265)"}
+DEFAULT_VIDEO_ENCODER = "x265"
+DEFAULT_OUTPUT_FORMAT = "mkv"
 DEFAULT_MAX_PICTURE_SIDE = 1920
 # 0xC000013A STATUS_CONTROL_C_EXIT -- user closed console / Ctrl+C / killed process
 HANDBRAKE_EXIT_CONTROL_C = -1073741510
@@ -43,7 +48,7 @@ class ValidationError(ValueError):
 
 @dataclass
 class Settings:
-    preset_file: str = ""
+    video_encoder: str = DEFAULT_VIDEO_ENCODER
     max_side: str = str(DEFAULT_MAX_PICTURE_SIDE)
     video_quality: str = ""
     video_framerate: str = ""
@@ -53,8 +58,9 @@ class Settings:
     frame_range_start: str = ""
     frame_range_end: str = ""
     frame_range_unit: str = "frames"
-    output_format: str = ""
+    output_format: str = DEFAULT_OUTPUT_FORMAT
     replace_original: bool = False
+    keep_all_tracks: bool = False
     files_text: str = ""
 
 
@@ -94,7 +100,6 @@ def config_read() -> dict:
     legacy = _migrate_legacy_ini()
     if legacy:
         return {
-            "preset_file": legacy.get("presetFile", ""),
             "max_side": legacy.get("maxSide", str(DEFAULT_MAX_PICTURE_SIDE)),
             "video_quality": legacy.get("videoQuality", ""),
             "video_framerate": legacy.get("videoFramerate", ""),
@@ -119,7 +124,7 @@ def config_write(data: dict) -> None:
 def config_load_settings() -> Settings:
     data = config_read()
     return Settings(
-        preset_file=str(data.get("preset_file") or ""),
+        video_encoder=str(data.get("video_encoder") or DEFAULT_VIDEO_ENCODER),
         max_side=str(data.get("max_side") or DEFAULT_MAX_PICTURE_SIDE),
         video_quality=str(data.get("video_quality") or ""),
         video_framerate=str(data.get("video_framerate") or ""),
@@ -129,15 +134,16 @@ def config_load_settings() -> Settings:
         frame_range_start=str(data.get("frame_range_start") or ""),
         frame_range_end=str(data.get("frame_range_end") or ""),
         frame_range_unit=str(data.get("frame_range_unit") or "frames"),
-        output_format=str(data.get("output_format") or ""),
+        output_format=str(data.get("output_format") or DEFAULT_OUTPUT_FORMAT),
         replace_original=bool(data.get("replace_original")),
+        keep_all_tracks=bool(data.get("keep_all_tracks")),
         files_text=str(data.get("files_text") or ""),
     )
 
 
 def config_save_settings(settings: Settings) -> None:
     data = {
-        "preset_file": settings.preset_file,
+        "video_encoder": settings.video_encoder,
         "max_side": settings.max_side,
         "video_quality": settings.video_quality,
         "video_framerate": settings.video_framerate,
@@ -149,6 +155,7 @@ def config_save_settings(settings: Settings) -> None:
         "frame_range_unit": settings.frame_range_unit,
         "output_format": settings.output_format,
         "replace_original": settings.replace_original,
+        "keep_all_tracks": settings.keep_all_tracks,
         "files_text": settings.files_text,
     }
     try:
@@ -221,6 +228,49 @@ def expand_paths(paths: list[Path]) -> list[Path]:
 
 def parse_input_paths(text: str) -> list[Path]:
     return expand_paths(paths_from_text_lines(text))
+
+
+@dataclass(frozen=True)
+class CutSegment:
+    project: Path
+    index: int
+    start: float
+    end: float
+    name: str
+
+
+def losslesscut_segments(video: Path) -> list[CutSegment]:
+    """Read valid segments from projects beside this video, matching their media name."""
+    segments: list[CutSegment] = []
+    try:
+        projects = sorted((p for p in video.parent.iterdir() if p.suffix.lower() == '.llc'),
+                          key=lambda p: p.name.casefold())
+    except OSError:
+        return segments
+    for project in projects:
+        try:
+            data = json5.loads(project.read_text(encoding='utf-8-sig'))
+            if not isinstance(data, dict) or not isinstance(data.get('mediaFileName'), str):
+                continue
+            if data['mediaFileName'].casefold() != video.name.casefold():
+                continue
+            cuts = data.get('cutSegments')
+            if not isinstance(cuts, list):
+                continue
+            for index, cut in enumerate(cuts, 1):
+                if not isinstance(cut, dict):
+                    continue
+                start, end = cut.get('start', 0), cut.get('end')
+                if (isinstance(start, bool) or isinstance(end, bool)
+                        or not isinstance(start, (int, float)) or not isinstance(end, (int, float))
+                        or not math.isfinite(start) or not math.isfinite(end)
+                        or start < 0 or end <= start):
+                    continue
+                name = cut.get('name')
+                segments.append(CutSegment(project, index, start, end, name if isinstance(name, str) else ''))
+        except (OSError, UnicodeError, ValueError, TypeError):
+            continue
+    return segments
 
 
 def paths_from_only_list(list_path: Optional[str], only_files: Optional[list[str]]) -> list[Path]:
@@ -354,65 +404,24 @@ def framerate_for_encode(requested_fps: Optional[float], source_fps: Optional[fl
     return min(requested_fps, source_fps)
 
 
-# --- preset JSON ---
+# --- encoder / output format ---
 
 
-def list_preset_json_files() -> list[Path]:
-    if not PRESET_DIR.is_dir():
-        return []
-    rows = [p for p in PRESET_DIR.iterdir() if p.is_file() and p.suffix.lower() == ".json"]
-    rows.sort(key=lambda p: p.name.casefold())
-    return rows
-
-
-def output_ext_from_handbrake_file_format(file_format: str) -> str:
-    key = (file_format or "").lower()
-    if key == "av_mkv" or "mkv" in key:
-        return ".mkv"
-    if key == "av_mp4" or "mp4" in key:
-        return ".mp4"
-    if key == "av_webm" or "webm" in key:
-        return ".webm"
-    return ".mkv"
-
-
-OUTPUT_FORMAT_CHOICES = ("", "mp4", "mkv")
+def parse_video_encoder(raw: str) -> str:
+    if raw not in VIDEO_ENCODERS:
+        raise ValidationError("Choose H.265 (NVEnc) or H.265 (x265).")
+    return raw
 
 
 def parse_output_format(raw: str) -> str:
-    s = raw.strip().lower()
-    if s not in OUTPUT_FORMAT_CHOICES:
-        raise ValidationError('Output format must be blank (preset default), "mp4", or "mkv".')
+    s = raw.strip().lower() or DEFAULT_OUTPUT_FORMAT
+    if s not in ("mp4", "mkv"):
+        raise ValidationError('Output format must be "mp4" or "mkv".')
     return s
 
 
-def handbrake_format_flag(output_format: str) -> Optional[str]:
-    if output_format == "mp4":
-        return "av_mp4"
-    if output_format == "mkv":
-        return "av_mkv"
-    return None
-
-
-def active_preset_from_handbrake_json(preset_path: Path) -> tuple[str, str]:
-    text = preset_path.read_text(encoding="utf-8-sig")
-    root = json.loads(text)
-    preset_list = root.get("PresetList")
-    if not preset_list:
-        raise ValidationError("PresetList missing or empty.")
-    chosen = None
-    for p in preset_list:
-        if isinstance(p, dict) and p.get("Default") is True:
-            chosen = p
-            break
-    if chosen is None:
-        chosen = preset_list[0]
-    if not chosen:
-        raise ValidationError("No preset object in PresetList.")
-    preset_name = chosen.get("PresetName")
-    if not preset_name:
-        raise ValidationError("Active preset has no PresetName.")
-    return str(preset_name), output_ext_from_handbrake_file_format(chosen.get("FileFormat", ""))
+def handbrake_format_flag(output_format: str) -> str:
+    return "av_" + parse_output_format(output_format)
 
 
 # --- option parsing (mirrors DOpus_handbrake.js validation) ---
@@ -436,7 +445,7 @@ def parse_video_quality_override(raw: str) -> Optional[float]:
     try:
         return float(s)
     except ValueError:
-        raise ValidationError("Video quality must be a number, or leave blank to use the preset.")
+        raise ValidationError("Video quality must be a number, or leave blank to use HandBrake's default.")
 
 
 def parse_video_framerate_override(raw: str) -> Optional[float]:
@@ -448,7 +457,7 @@ def parse_video_framerate_override(raw: str) -> Optional[float]:
     except ValueError:
         n = -1
     if n <= 0:
-        raise ValidationError("Frame rate must be a positive number, or leave blank to use the preset.")
+        raise ValidationError("Frame rate must be a positive number, or leave blank to preserve the source timing.")
     return n
 
 
@@ -613,7 +622,7 @@ def overrides_for_input(
 
 @dataclass
 class EncodeOptions:
-    preset_path: Path
+    video_encoder: str
     max_picture_side: int
     video_quality: Optional[float]
     video_framerate: Optional[float]
@@ -621,11 +630,12 @@ class EncodeOptions:
     frame_range: Optional[FrameRange]
     output_format: str
     replace_original: bool
+    keep_all_tracks: bool
 
 
-def build_encode_options(settings: Settings, preset_path: Path) -> EncodeOptions:
+def build_encode_options(settings: Settings) -> EncodeOptions:
     return EncodeOptions(
-        preset_path=preset_path,
+        video_encoder=parse_video_encoder(settings.video_encoder),
         max_picture_side=parse_max_picture_side(settings.max_side),
         video_quality=parse_video_quality_override(settings.video_quality),
         video_framerate=parse_video_framerate_override(settings.video_framerate),
@@ -637,6 +647,7 @@ def build_encode_options(settings: Settings, preset_path: Path) -> EncodeOptions
         ),
         output_format=parse_output_format(settings.output_format),
         replace_original=settings.replace_original,
+        keep_all_tracks=settings.keep_all_tracks,
     )
 
 
@@ -735,32 +746,9 @@ def _reset_cancel_flag() -> None:
 def _stream_process_output(proc: subprocess.Popen, on_output: Optional[OutputSink]) -> None:
     if proc.stdout is None or on_output is None:
         return
-    carry = ""
-    try:
-        while True:
-            chunk = proc.stdout.read(4096)
-            if not chunk:
-                break
-            carry += chunk.decode("utf-8", errors="replace")
-            while carry:
-                r = carry.find("\r")
-                n = carry.find("\n")
-                if r == -1 and n == -1:
-                    break
-                if n != -1 and (r == -1 or n < r):
-                    line, carry = carry[:n], carry[n + 1:]
-                    line = line.strip("\r")
-                    if line:
-                        on_output(line, False)
-                else:
-                    line, carry = carry[:r], carry[r + 1:]
-                    if line:
-                        on_output(line, True)
-        tail = carry.strip("\r\n")
-        if tail:
-            on_output(tail, False)
-    except OSError:
-        pass
+    from process_runner import stream_lines
+
+    stream_lines(proc.stdout, on_output)
 
 
 def _run_handbrake_cmd(cmd: list[str], on_output: Optional[OutputSink]) -> int:
@@ -785,35 +773,48 @@ def _run_handbrake_cmd(cmd: list[str], on_output: Optional[OutputSink]) -> int:
         with _active_procs_lock:
             if proc in _active_procs:
                 _active_procs.remove(proc)
+        reader.join(timeout=2.0)
         if proc.stdout is not None:
             try:
                 proc.stdout.close()
             except OSError:
                 pass
-        reader.join(timeout=2.0)
     return rc
 
 
+def keep_all_tracks_cli_args() -> list[str]:
+    """Every audio and subtitle track, chapters, tags and HDR dynamic metadata.
+
+    Audio is passed through untouched; codecs the container can't hold fall back to AAC.
+    """
+    return [
+        "--all-audio", "-E", "copy", "--audio-fallback", "av_aac",
+        "--all-subtitles",
+        "--markers",
+        "--keep-metadata",
+        "--hdr-dynamic-metadata", "all",
+    ]
+
+
 def _build_encode_cmd(
-    cli: Path, input_path: Path, output_path: Path, preset_name: str,
+    cli: Path, input_path: Path, output_path: Path,
     options: EncodeOptions, quality: Optional[float], framerate: Optional[float],
 ) -> list[str]:
     cmd = [
         os.fspath(cli),
-        "--preset-import-file", os.fspath(options.preset_path),
-        "-Z", preset_name,
+        "-e", options.video_encoder,
         "--maxWidth", str(options.max_picture_side),
         "--maxHeight", str(options.max_picture_side),
         "--loose-anamorphic",
     ]
-    format_flag = handbrake_format_flag(options.output_format)
-    if format_flag is not None:
-        cmd += ["-f", format_flag]
+    cmd += ["-f", handbrake_format_flag(options.output_format)]
     if quality is not None:
         cmd += ["-q", str(quality)]
     if framerate is not None:
         cmd += ["-r", str(framerate)]
     cmd += frame_range_cli_args(options.frame_range)
+    if options.keep_all_tracks:
+        cmd += keep_all_tracks_cli_args()
     cmd += ["-i", os.fspath(input_path), "-o", os.fspath(output_path)]
     return cmd
 
@@ -831,19 +832,15 @@ def run_encode(
         if on_output:
             on_output(text, False)
 
-    try:
-        preset_name, out_ext = active_preset_from_handbrake_json(options.preset_path)
-    except (ValidationError, OSError, json.JSONDecodeError) as ex:
-        return ActionResult(False, f"Could not read preset JSON: {ex}\n\n{options.preset_path}", log)
-    if options.output_format:
-        out_ext = "." + options.output_format
+    out_ext = "." + options.output_format
 
     cli = resolve_handbrake_cli()
     if not cli:
         return ActionResult(False, "HandBrakeCLI.exe not found under Program Files\\HandBrake.", log)
 
     emit(
-        f'HandBrake: using preset "{preset_name}" (max picture side {options.max_picture_side}, '
+        f'HandBrake: using video encoder "{VIDEO_ENCODERS[options.video_encoder]}" '
+        f'(max picture side {options.max_picture_side}, '
         f"output {out_ext})"
     )
 
@@ -865,7 +862,7 @@ def run_encode(
                 )
             framerate = capped
 
-        cmd = _build_encode_cmd(cli, input_path, output_path, preset_name, options, quality, framerate)
+        cmd = _build_encode_cmd(cli, input_path, output_path, options, quality, framerate)
         emit("HandBrakeCLI: " + " ".join(f'"{c}"' if " " in c else c for c in cmd))
         rc = _run_handbrake_cmd(cmd, on_output)
 
@@ -902,17 +899,6 @@ def run_encode(
 # --- CLI (headless "repeat last settings") ---
 
 
-def resolve_preset_path(preset_file: str) -> Optional[Path]:
-    rows = list_preset_json_files()
-    if not rows:
-        return None
-    if preset_file:
-        for p in rows:
-            if p.name.casefold() == preset_file.casefold():
-                return p
-    return rows[0]
-
-
 def run_repeat_last(only_list: Optional[str], only_files: Optional[list[str]]) -> int:
     settings = config_load_settings()
     paths = paths_from_only_list(only_list, only_files)
@@ -920,20 +906,17 @@ def run_repeat_last(only_list: Optional[str], only_files: Optional[list[str]]) -
     if not paths:
         print("HandBrake: no files to encode.")
         return 1
-    preset_path = resolve_preset_path(settings.preset_file)
-    if not preset_path:
-        print(f"No preset JSON files found in:\n{PRESET_DIR}")
-        return 1
     try:
-        options = build_encode_options(settings, preset_path)
+        options = build_encode_options(settings)
     except ValidationError as ex:
         print(str(ex))
         return 1
 
-    def on_output(text: str, replace_last: bool) -> None:
-        print(text)
+    from console_out import ConsoleOut
 
-    result = run_encode(paths, options, on_output=on_output)
+    out = ConsoleOut()
+    result = run_encode(paths, options, on_output=out.emit)
     _delete_only_list_file(only_list)
-    print(result.summary)
+    out.emit(result.summary, tone="ok" if result.ok else "error")
+    out.end()
     return 0 if result.ok else 1

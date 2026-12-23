@@ -9,6 +9,8 @@ from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import QApplication, QPlainTextEdit, QProgressBar
 
+from console_out import ConsoleOut
+
 from . import icons
 from .app import palette
 from .widgets import Card, Pill, button, icon_button
@@ -58,6 +60,7 @@ class ConsolePanel(Card):
         self._empty = True
         self._cancel: Optional[Callable[[], None]] = None
         self.was_stopped = False
+        self._out = ConsoleOut.for_window()  # Tandem's console shows the same lines
 
     @staticmethod
     def _make_fmt(colour: str, bold: bool = False) -> QTextCharFormat:
@@ -86,12 +89,15 @@ class ConsolePanel(Card):
         self.clear()
         for line in (text or "").splitlines() or [""]:
             self.append(line, tone=tone)
+        self._out.end()
         self.view.moveCursor(QTextCursor.Start)
 
     def append(self, text: str, replace_last: bool = False, tone: Optional[str] = None) -> None:
         sb = self.view.verticalScrollBar()
         at_bottom = sb.value() >= sb.maximum() - 4
-        fmt = self._fmt[tone or self._tone_for(text)]
+        tone = tone or self._tone_for(text)
+        fmt = self._fmt[tone]
+        self._out.emit(text, replace_last, tone)
         cur = QTextCursor(self.view.document())
         cur.movePosition(QTextCursor.End)
         if replace_last and not self._empty:
@@ -124,6 +130,7 @@ class ConsolePanel(Card):
             for i, line in enumerate(summary.splitlines()):
                 first = "warn" if self.was_stopped else "ok" if ok else "error" if ok is False else "text"
                 self.append(line, tone=first if i == 0 else None)
+        self._out.end()
         if self.was_stopped:
             self.pill.set_tone("warn", "Stopped")
         elif ok is None:

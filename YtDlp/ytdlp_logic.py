@@ -15,7 +15,7 @@ import subprocess
 import sys
 import tempfile
 import urllib.request
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -46,6 +46,7 @@ class Settings:
     impersonate: bool = False
     keep_console: bool = False
     dest: str = ""
+    http_chunking: bool = False
 
 
 @dataclass
@@ -222,6 +223,8 @@ def build_args(settings: Settings, extra_args: str, *, with_cookies: bool) -> li
     args += ["--remote-components", "ejs:github"]
     if settings.impersonate:
         args += ["--impersonate", "chrome"]
+    if settings.http_chunking:
+        args += ["--http-chunk-size", "1M"]
     if settings.no_cookies:
         args.append("--no-cookies")
     if not settings.audio:
@@ -300,6 +303,21 @@ def local_version(cmd: list[str]) -> str:
         return ""
 
 
+def chrome_impersonation_unavailable(cmd: list[str]) -> bool:
+    """Only skip the option when yt-dlp explicitly reports Chrome as unavailable."""
+    try:
+        result = subprocess.run(
+            [*cmd, "--ignore-config", "--list-impersonate-targets"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=_win_flags(), env=_utf8_env(), timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0 and bool(
+        re.search(r"^Chrome\s+-\s+[^\r\n]*\(unavailable\)[ \t]*$", result.stdout, re.I | re.M)
+    )
+
+
 def latest_version() -> str:
     try:
         req = urllib.request.Request(GITHUB_LATEST, headers={"User-Agent": "YtDlpTool"})
@@ -358,6 +376,10 @@ def run_download(
     emit(f"Saving to {dest}", False)
     if settings.update:
         update_ytdlp(runner, cmd, python)
+    if settings.impersonate and not runner.cancelled and chrome_impersonation_unavailable(cmd):
+        emit("Warning: Chrome impersonation is unavailable in this yt-dlp installation. "
+             "Continuing without the Impersonate Chrome option (requires curl_cffi).", False)
+        settings = replace(settings, impersonate=False)
 
     fd, url_file = tempfile.mkstemp(prefix="yt-dlp-url-", suffix=".txt")
     try:

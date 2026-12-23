@@ -5,7 +5,7 @@
 // Uses tab.selected_files and Item.realpath (not Tab.selected / raw path strings)
 // to avoid 0x8000ffff COM issues in JScript.
 
-var LOSSLESSCUT_EXE = "C:\\Users\\WXP\\Desktop\\Tools\\LosslessCut-win-x64\\LosslessCut.exe";
+var LOSSLESSCUT_REPO = "C:\\Users\\WXP\\Documents\\GitHub\\lossless-cut";
 
 function OnClick(clickData) {
     var tab = clickData.func.sourcetab;
@@ -16,17 +16,22 @@ function OnClick(clickData) {
 
     var shell = new ActiveXObject("WScript.Shell");
     var fso = new ActiveXObject("Scripting.FileSystemObject");
-    var exe = shell.ExpandEnvironmentStrings(LOSSLESSCUT_EXE);
+    var repo = shell.ExpandEnvironmentStrings(LOSSLESSCUT_REPO);
+    var exe = fso.BuildPath(repo, "node_modules\\electron\\dist\\electron.exe");
+    var entry = fso.BuildPath(repo, "out\\main\\index.js");
 
-    if (!fso.FileExists(exe)) {
-        DOpus.dlg.message("LosslessCut not found at:\n" + exe, "LosslessCut");
+    if (!fso.FileExists(exe) || !fso.FileExists(entry)) {
+        DOpus.dlg.message("LosslessCut build or Electron runtime missing in:\n" + repo, "LosslessCut");
         return;
     }
 
+    // The checkout resolves its bundled FFmpeg relative to its working directory.
+    shell.CurrentDirectory = repo;
+    var launch = '"' + exe + '" "."';
+
     if (tab.selstats.selfiles === 0) {
-        var execBare = '"' + exe + '"';
-        DOpus.Output("LosslessCut: " + execBare);
-        shell.Run(execBare, 1, false);
+        DOpus.Output("LosslessCut: " + launch);
+        shell.Run(launch, 1, false);
         return;
     }
 
@@ -39,9 +44,8 @@ function OnClick(clickData) {
     }
 
     if (paths.length === 0) {
-        var execFallback = '"' + exe + '"';
-        DOpus.Output("LosslessCut (no paths after enumerate): " + execFallback);
-        shell.Run(execFallback, 1, false);
+        DOpus.Output("LosslessCut (no paths after enumerate): " + launch);
+        shell.Run(launch, 1, false);
         return;
     }
 
@@ -50,7 +54,7 @@ function OnClick(clickData) {
         DOpus.Output("LosslessCut: " + paths.length + " files selected; opening first only: " + targetPath);
     }
 
-    var exec = '"' + exe + '" "' + targetPath + '"';
+    var exec = launch + ' "' + targetPath + '"';
     DOpus.Output("LosslessCut: " + exec);
     shell.Run(exec, 1, false);
 }

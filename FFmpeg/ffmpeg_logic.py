@@ -9,6 +9,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -17,6 +18,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+
+from motion_photo import (
+    JPEG_EXTENSIONS, component_root, recombine_motion_photo, split_motion_photo,
+)
 
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
@@ -54,8 +59,8 @@ DISCARD_VIDEO_FILENAME_TAG = " [audio only]"
 WINDOWS_MAX_FILENAME_LEN = 255
 
 LAST_ACTIONS = (
-    "convert", "cover", "discardvid", "discardaud", "mono", "splitav", "splitch", "mergevid",
-    "rotatecw", "rotateccw", "fliph", "flipv", "trimstart", "framesample",
+    "convert", "cover", "llcthumbnail", "discardvid", "discardaud", "mono", "splitav", "splitch", "mergevid",
+    "rotatecw", "rotateccw", "fliph", "flipv", "trimstart", "framesample", "motionsplit", "motioncombine",
 )
 DEFAULT_LAST_ACTION = "convert"
 
@@ -575,36 +580,13 @@ def shutdown_ffmpeg_tool(
 def _stream_process_stderr(proc: subprocess.Popen) -> None:
     if proc.stderr is None:
         return
-    carry = ""
-    try:
-        while True:
-            chunk = proc.stderr.read(4096)
-            if not chunk:
-                break
-            carry += chunk.decode("utf-8", errors="replace")
-            while carry:
-                r = carry.find("\r")
-                n = carry.find("\n")
-                if r == -1 and n == -1:
-                    break
-                if n != -1 and (r == -1 or n < r):
-                    line, carry = carry[:n], carry[n + 1 :]
-                    line = line.strip("\r")
-                    if line:
-                        _emit_output(line, replace_last=False)
-                else:
-                    line, carry = carry[:r], carry[r + 1 :]
-                    if line:
-                        _emit_output(line, replace_last=True)
-        tail = carry.strip("\r\n")
-        if tail:
-            _emit_output(tail, replace_last=False)
-    except OSError:
-        pass
+    from process_runner import stream_lines
+
+    stream_lines(proc.stderr, lambda line, replace: _emit_output(line, replace_last=replace))
 
 
 def _run_cmd(
-    cmd: str,
+    cmd: str | list[str],
     log: list[str],
     *,
     job_output: Optional[Path | str] = None,
@@ -622,10 +604,10 @@ def _run_cmd(
     for p in outputs:
         register_job_output(p)
 
-    log.append(cmd)
+    log.append(cmd if isinstance(cmd, str) else subprocess.list2cmdline(cmd))
     try:
         popen_kwargs: dict = {
-            "shell": True,
+            "shell": isinstance(cmd, str),
             "stderr": subprocess.PIPE,
             "stdout": subprocess.DEVNULL,
             "creationflags": _win_subprocess_flags(),
@@ -641,12 +623,12 @@ def _run_cmd(
             with _active_procs_lock:
                 if proc in _active_procs:
                     _active_procs.remove(proc)
+            reader.join(timeout=2.0)
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-            reader.join(timeout=2.0)
     except OSError as ex:
         log.append(f"Error: {ex}")
         _finish_job_outputs(outputs, -1)
@@ -2763,6 +2745,145 @@ def run_frame_sample(
     return ActionResult(ok > 0, summary, log)
 
 
+def run_motion_photos(paths: list[Path], *, combine: bool) -> ActionResult:
+    log = _job_log()
+    expanded = expand_paths(paths)
+    if combine:
+        targets = dedupe_paths([root for path in expanded if (root := component_root(path)) is not None])
+        verb = "Recombined"
+        empty = "Select a .still.jpg, .motion.mp4, or .motion.json from a split."
+    else:
+        targets = [
+            path for path in expanded
+            if path.suffix.lower() in JPEG_EXTENSIONS and component_root(path) is None
+        ]
+        verb = "Split"
+        empty = "Select one or more JPEG Motion Photos."
+    if not targets:
+        return ActionResult(False, empty, log)
+
+    succeeded = 0
+    for path in targets:
+        if _cancelled():
+            return ActionResult(False, f"Canceled after processing {succeeded} of {len(targets)}.", log)
+        try:
+            outputs = (recombine_motion_photo(path),) if combine else split_motion_photo(path)
+        except (OSError, ValueError) as exc:
+            log.append(f"{path.name}: {exc}")
+            continue
+        succeeded += 1
+        log.append(f"{verb} {path.name} → " + ", ".join(output.name for output in outputs))
+    return ActionResult(succeeded == len(targets), f"{verb} {succeeded} of {len(targets)} Motion Photo(s).", log)
+
+
+LOSSLESSCUT_THUMBNAIL_EXTENSIONS = {".mp4", ".m4v"}
+
+
+def read_losslesscut_project(path: Path) -> dict:
+    import json5
+
+    try:
+        project = json5.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read {path.name}: {exc}") from exc
+    if not isinstance(project, dict) or project.get("version") != 2:
+        raise ValueError(f"Expected a LosslessCut v2 project: {path.name}")
+    return project
+
+
+def apply_losslesscut_thumbnail(video: Path, timestamp: float, log: list[str]) -> None:
+    stream_info = _ffprobe_line(video, [
+        "-select_streams", "v", "-show_entries",
+        "stream=index:stream_disposition=attached_pic:format=duration", "-of", "json",
+    ])
+    if not stream_info:
+        raise ValueError("Could not read video streams.")
+    info = json.loads(stream_info)
+    video_streams = [stream for stream in info["streams"]
+                     if not stream.get("disposition", {}).get("attached_pic")]
+    if not video_streams:
+        raise ValueError("No video stream found.")
+    duration = info.get("format", {}).get("duration")
+    if duration not in (None, "N/A") and timestamp >= float(duration):
+        raise ValueError("The thumbnail mark is past the end of the video.")
+
+    # Keep the temporary output on the same volume for atomic replacement.
+    with tempfile.TemporaryDirectory(prefix=".opus-thumbnail-", dir=video.parent) as scratch:
+        cover = Path(scratch) / "cover.jpg"
+        output = Path(scratch) / ("video" + video.suffix.lower())
+        if _run_cmd([
+            "ffmpeg.exe", "-nostdin", "-v", "error", "-ss", f"{timestamp:.9f}", "-i", str(video),
+            "-map", f"0:{video_streams[0]['index']}", "-frames:v", "1", "-q:v", "2", str(cover),
+        ], log) != 0 or not cover.is_file():
+            raise ValueError("FFmpeg could not extract a frame at the thumbnail mark.")
+
+        if _run_cmd([
+            "ffmpeg.exe", "-nostdin", "-v", "error", "-i", str(video), "-i", str(cover),
+            "-map", "0", "-map", "-0:v:disp:attached_pic?", "-map", "1:v:0",
+            "-map_metadata", "0", "-map_chapters", "0", "-c", "copy",
+            f"-disposition:v:{len(video_streams)}", "attached_pic", str(output),
+        ], log) != 0 or not output.is_file():
+            raise ValueError("FFmpeg could not embed the cover.")
+        output_dispositions = _ffprobe_line(output, [
+            "-select_streams", "v", "-show_entries", "stream_disposition=attached_pic",
+            "-of", "json",
+        ])
+        if not output_dispositions or sum(
+            stream["disposition"]["attached_pic"]
+            for stream in json.loads(output_dispositions)["streams"]
+        ) != 1:
+            raise ValueError("The output does not contain the embedded cover.")
+        if _cancelled():
+            raise ValueError("Cancelled.")
+        os.replace(output, video)
+
+
+def run_losslesscut_thumbnails(paths: list[Path]) -> ActionResult:
+    videos = [path for path in paths if path.suffix.lower() in LOSSLESSCUT_THUMBNAIL_EXTENSIONS]
+    if not videos:
+        return ActionResult(False, "Select at least one MP4 or M4V video.")
+    log: list[str] = []
+    selected_projects: list[tuple[Path, dict]] = []
+    try:
+        for path in paths:
+            if path.suffix.lower() == ".llc":
+                selected_projects.append((path, read_losslesscut_project(path)))
+    except ImportError:
+        return ActionResult(False, "Install json5 from FFmpeg/requirements.txt to read LosslessCut projects.")
+    except ValueError as exc:
+        return ActionResult(False, str(exc))
+
+    updated = 0
+    for video in videos:
+        if _cancelled():
+            break
+        try:
+            explicit = [(path, project) for path, project in selected_projects
+                        if str(project.get("mediaFileName", "")).casefold() == video.name.casefold()]
+            if len(explicit) > 1:
+                raise ValueError("More than one selected project refers to this video.")
+            if explicit:
+                project_path, project = explicit[0]
+            else:
+                project_path = video.with_name(f"{video.stem}-proj.llc")
+                if not project_path.is_file():
+                    raise ValueError(f"{project_path.name} was not found. Add the .llc file to the selection if saved elsewhere.")
+                project = read_losslesscut_project(project_path)
+            if str(project.get("mediaFileName", "")).casefold() != video.name.casefold():
+                raise ValueError(f"{project_path.name} refers to a different video.")
+            timestamp = project.get("thumbnailTime")
+            if type(timestamp) not in (int, float) or not math.isfinite(timestamp) or timestamp < 0:
+                raise ValueError(f"No valid thumbnail mark in {project_path.name}. Use Mark thumbnail in LosslessCut.")
+            apply_losslesscut_thumbnail(video, timestamp, log)
+            log.append(f"{video.name}: applied thumbnail at {timestamp:.3f} s")
+            updated += 1
+        except ImportError:
+            return ActionResult(False, "Install json5 from FFmpeg/requirements.txt to read LosslessCut projects.", log)
+        except (OSError, ValueError, OverflowError) as exc:
+            log.append(f"{video.name}: {exc}")
+    return ActionResult(updated == len(videos), f"Applied LosslessCut thumbnails to {updated} of {len(videos)} videos.", log)
+
+
 def run_action(
     action: str,
     paths: list[Path],
@@ -2785,8 +2906,12 @@ def _run_action_impl(
 ) -> ActionResult:
     if action == "convert":
         return run_convert(paths, settings.mode, settings.format_name, settings.quality)
+    if action in ("motionsplit", "motioncombine"):
+        return run_motion_photos(paths, combine=action == "motioncombine")
     if action == "cover":
         return run_split_or_combine_cover(paths, settings.replace_video_with_image)
+    if action == "llcthumbnail":
+        return run_losslesscut_thumbnails(expand_paths(paths))
     if action == "discardvid":
         return run_discard_video(paths)
     if action == "discardaud":
@@ -2821,13 +2946,6 @@ def _run_action_impl(
     return ActionResult(False, f"Unknown action: {action}", [])
 
 
-def format_action_log(result: ActionResult) -> str:
-    lines = [result.summary, ""]
-    if result.log:
-        lines.extend(result.log)
-    return "\n".join(lines)
-
-
 def run_cli(argv: list[str]) -> int:
     import argparse
 
@@ -2852,10 +2970,23 @@ def run_cli(argv: list[str]) -> int:
         if not paths:
             print("No files to process.", file=sys.stderr)
             return 2
-        result = run_action(args.action, paths, settings)
+        from console_out import ConsoleOut
+
+        out = ConsoleOut()
+        shown: set[str] = set()
+
+        def on_output(text: str, replace_last: bool) -> None:
+            shown.add(text)
+            out.emit(text, replace_last)
+
+        result = run_action(args.action, paths, settings, on_output=on_output)
         settings.last_action = args.action
         config_save_settings(settings, last_action=args.action)
-        print(format_action_log(result))
+        for line in result.log or []:
+            if line not in shown:
+                out.emit(line)
+        out.emit(result.summary, tone="ok" if result.ok else "error")
+        out.end()
         return 0 if result.ok else 1
 
     from ffmpeg_gui import run_gui

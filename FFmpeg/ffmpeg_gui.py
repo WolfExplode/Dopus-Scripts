@@ -47,6 +47,9 @@ ACTION_TITLES = {
     "flipv": "Flip vertical",
     "trimstart": "Cut & replace",
     "cover": "Split / combine cover",
+    "llcthumbnail": "Apply thumbnail from LosslessCut",
+    "motionsplit": "Split Motion Photo",
+    "motioncombine": "Recombine Motion Photo",
     "discardvid": "Discard video",
     "discardaud": "Discard audio",
     "mono": "Audio to mono",
@@ -58,9 +61,10 @@ ACTION_TITLES = {
 
 PAGE_FOR_ACTION = {
     "convert": "convert", "rotatecw": "rotate", "rotateccw": "rotate", "fliph": "rotate",
-    "flipv": "rotate", "trimstart": "cut", "cover": "cover", "discardvid": "cover",
+    "flipv": "rotate", "trimstart": "cut", "cover": "cover", "llcthumbnail": "cover", "discardvid": "cover",
     "discardaud": "audio", "mono": "audio", "splitav": "audio", "splitch": "audio",
     "mergevid": "merge", "framesample": "timelapse",
+    "motionsplit": "motion", "motioncombine": "motion",
 }
 
 
@@ -109,6 +113,8 @@ class FFmpegWindow(ui.ToolWindow):
         self.add_page("rotate", "Rotate & flip", icons.ROTATE, self._build_rotate(), overline="Transform in place")
         self.add_page("cover", "Cover art", icons.IMAGE, self._build_cover(),
                       overline="Embed · extract", on_run=lambda: self.run("cover"))
+        self.add_page("motion", "Motion Photo", icons.IMAGE, self._build_motion(),
+                      overline="JPEG Motion Photos")
         self.add_page("audio", "Audio", icons.MUSIC, self._build_audio(), overline="Streams & channels")
         self.add_page("merge", "Merge", icons.MERGE, self._build_merge(),
                       overline="Join videos", on_run=lambda: self.run("mergevid"))
@@ -198,7 +204,28 @@ class FFmpegWindow(ui.ToolWindow):
                         "Grabs one frame and replaces the video with a still slideshow; audio is copied.",
                         icons.SLIDESHOW)
         still.add_actions(self._action("discardvid", kind="secondary", glyph=icons.SLIDESHOW))
-        return ui.page(pair, still)
+        thumbnail = ui.Card(
+            "Apply thumbnail from LosslessCut",
+            "Select MP4 or M4V videos with a thumbnail mark in their neighboring LosslessCut project. "
+            "If a project is elsewhere, add its .llc file alongside the video. Applies the cover in place.",
+            icons.IMAGE,
+        )
+        thumbnail.add_actions(self._action("llcthumbnail", glyph=icons.IMAGE))
+        return ui.page(thumbnail, pair, still)
+
+    def _build_motion(self):
+        card = ui.Card(
+            "Motion Photo",
+            "Split JPEG Motion Photos into a still, an MP4, and a metadata sidecar. "
+            "Keep all three together and select any one to recombine. "
+            "To use an edited clip, replace the split MP4 before recombining.",
+            icons.IMAGE,
+        )
+        card.add_actions(
+            self._action("motionsplit", "Split", glyph=icons.CUT),
+            self._action("motioncombine", "Recombine", "secondary", icons.MERGE),
+        )
+        return ui.page(card)
 
     def _build_audio(self):
         s = self.settings

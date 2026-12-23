@@ -1,7 +1,7 @@
 """
 HandBrake Tool -- entry point (GUI and headless repeat).
 
-Batch-encodes with a HandBrake preset JSON from this folder.
+Batch-encodes with the selected H.265 video encoder.
 See handbrake_logic.py and handbrake_gui.py.
 """
 

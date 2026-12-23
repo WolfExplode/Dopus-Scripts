@@ -10,7 +10,7 @@ log on the right that streams the underlying program's output.
 | Folder | Window | What it does | Opus button |
 |---|---|---|---|
 | `FFmpeg/` | FFmpeg Tool | Convert, cut, rotate/flip, cover art, audio streams, merge with chapters, timelapse frame sampling | `DOpus_ffmpeg.js`, `Rarely used scripts/DOpus_FrameExtractor.js` (opens the Timelapse page) |
-| `Handbrake/` | HandBrake Tool | Batch encode with a preset JSON from the folder, with quality/size/range overrides | `DOpus_handbrake.js` |
+| `Handbrake/` | HandBrake Tool | Batch encode with H.265 (NVEnc or x265), with quality/size/range controls | `DOpus_handbrake.js` |
 | `ImageConverter/` | Image Converter | Convert (ImageMagick, cjxl, texconv for Skyrim DDS) and resize images | `DOpus_image_converter.js` |
 | `Organize Files/` | Organize Files | Match marks, title cleanup, filename tags, JPG transfer, copy from list, text compare | `DOpus_OrganizeFiles.js` |
 | `TranslateFilename/` | Translate Filename | Translate file names to English (DeepSeek or Kimi), review, rename, revert | `DOpus_translate_filename.js` |
@@ -48,6 +48,13 @@ The Opus scripts find each tool next to themselves (`..\<Tool>\<Tool>.py`) and f
 back to `C:\Users\WXP\Documents\GitHub\Dopus-Scripts\…`; each script has a variable at
 the top to point it elsewhere.
 
+## Video thumbnails from LosslessCut
+
+1. In LosslessCut, move the playhead to the desired frame and click **Mark thumbnail** beside **Capture frame**.
+2. Select the MP4 or M4V in Directory Opus, open the FFmpeg Tool, and choose **Cover art → Apply thumbnail from LosslessCut**.
+
+The tool looks for `video-proj.llc` next to `video.mp4`. If the project is elsewhere, add the `.llc` file to the same selection as the video. The action replaces any embedded cover in place and copies the existing video and audio streams. Display depends on the Windows thumbnail provider (for example, Icaros with embedded covers enabled).
+
 ## Layout
 
 ```
@@ -59,6 +66,7 @@ Shared/
     paths.py          PathList (drag-and-drop file list), PathField, file pickers
     console.py        ConsolePanel: streaming log with status pill, progress and Stop
     jobs.py           JobRunner / JobHost: run work on a thread, stream output, report results
+  console_out.py      print job output; repeats a window's activity log to Tandem's console
   process_runner.py   run a console program with live output and cancel (downloaders)
   recycle_delete.py   send files to the Recycle Bin
 <Tool>/

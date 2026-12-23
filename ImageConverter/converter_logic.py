@@ -608,12 +608,12 @@ def _run_cjxl(
             rc = proc.wait()
         finally:
             _untrack(proc)
+            reader.join(timeout=2.0)
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-            reader.join(timeout=2.0)
         return int(rc)
     except OSError as ex:
         emit(f"Error: {ex}", False)
@@ -803,32 +803,9 @@ def _stream_process_output(
     stream = stream if stream is not None else proc.stderr
     if stream is None:
         return
-    carry = ""
-    try:
-        while True:
-            chunk = stream.read(4096)
-            if not chunk:
-                break
-            carry += chunk.decode("utf-8", errors="replace")
-            while carry:
-                r = carry.find("\r")
-                n = carry.find("\n")
-                if r == -1 and n == -1:
-                    break
-                if n != -1 and (r == -1 or n < r):
-                    line, carry = carry[:n], carry[n + 1:]
-                    line = line.strip("\r")
-                    if line:
-                        emit(line, False)
-                else:
-                    line, carry = carry[:r], carry[r + 1:]
-                    if line:
-                        emit(line, True)
-        tail = carry.strip("\r\n")
-        if tail:
-            emit(tail, False)
-    except OSError:
-        pass
+    from process_runner import stream_lines
+
+    stream_lines(stream, emit)
 
 
 def _run_magick(
@@ -872,12 +849,12 @@ def _run_magick_cmd(exe: Path, cmd: list[str], emit: OutputSink) -> int:
             rc = proc.wait()
         finally:
             _untrack(proc)
+            reader.join(timeout=2.0)
             if proc.stderr is not None:
                 try:
                     proc.stderr.close()
                 except OSError:
                     pass
-            reader.join(timeout=2.0)
         return int(rc)
     except OSError as ex:
         emit(f"Error: {ex}", False)
@@ -1142,13 +1119,6 @@ def run_resize(
     return ConvertResult(True, summary, log, ok, fail)
 
 
-def format_convert_log(result: ConvertResult) -> str:
-    lines = [result.summary, ""]
-    if result.log:
-        lines.extend(result.log)
-    return "\n".join(lines)
-
-
 def run_cli(argv: list[str]) -> int:
     import argparse
 
@@ -1179,10 +1149,24 @@ def run_cli(argv: list[str]) -> int:
     )
     if not paths_text.strip():
         paths_text = settings.files_text
+    from console_out import ConsoleOut
+
+    out = ConsoleOut()
+    shown: set[str] = set()
+
+    def on_output(text: str, replace_last: bool) -> None:
+        shown.add(text)
+        out.emit(text, replace_last)
+
     result = run_convert(
         paths_text,
         settings,
         tab_folder=args.tab_folder,
+        on_output=on_output,
     )
-    print(format_convert_log(result))
+    for line in result.log or []:
+        if line not in shown:
+            out.emit(line)
+    out.emit(result.summary, tone="ok" if result.ok else "error")
+    out.end()
     return 0 if result.ok else 1

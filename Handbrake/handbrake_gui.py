@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Optional
 
 from handbrake_logic import (
     CONFIG_DIR,
-    PRESET_DIR,
+    VIDEO_ENCODERS,
     RANGE_UNIT_FRAMES,
     RANGE_UNIT_SECONDS,
     Settings,
@@ -19,10 +18,9 @@ from handbrake_logic import (
     cancel_running_jobs,
     config_load_settings,
     config_save_settings,
-    list_preset_json_files,
+    losslesscut_segments,
     parse_input_paths,
     parse_range_unit,
-    resolve_preset_path,
     run_encode,
 )
 
@@ -36,7 +34,6 @@ class HandBrakeWindow(ui.ToolWindow):
     def __init__(self, settings: Settings, files_text: str, only_list: Optional[str]):
         self.settings = settings
         self._only_list = only_list
-        self._presets = list_preset_json_files()
 
         self.files = ui.PathList(
             empty_text="Drop videos or folders here\nFolders are scanned recursively",
@@ -47,10 +44,10 @@ class HandBrakeWindow(ui.ToolWindow):
         files_card = ui.Card("Videos", "Launch from Directory Opus, drop from Explorer, or add below.", icons.OPEN_FILE)
         files_card.add(self.files, 1)
 
-        console = ui.ConsolePanel(placeholder="Pick a preset and files, then Encode. HandBrakeCLI progress streams here.")
+        console = ui.ConsolePanel(placeholder="Pick a video encoder and files, then Encode. HandBrakeCLI progress streams here.")
         super().__init__(
             title="HandBrake Tool",
-            tagline="Batch encode with presets",
+            tagline="Batch encode with H.265",
             glyph=icons.VIDEO,
             config_dir=CONFIG_DIR,
             inputs=files_card,
@@ -63,29 +60,29 @@ class HandBrakeWindow(ui.ToolWindow):
         self.jobs.lock_while_running(self.encode_btn)
         self.header_actions.addWidget(self.encode_btn)
 
-        self.add_page("encode", "Encode", icons.MOVIE, self._build_encode(), overline="Preset & output",
+        self.add_page("encode", "Encode", icons.MOVIE, self._build_encode(), overline="Encoder & output",
                       on_run=self.encode)
         self.add_page("tuning", "Quality", icons.SPEED, self._build_tuning(), overline="Picture & rate",
                       on_run=self.encode)
         self.add_page("range", "Range", icons.CUT, self._build_range(), overline="Partial encode",
                       on_run=self.encode)
+        self.files.changed.connect(self._files_changed)
+        self._refresh_segments()
 
-        note = ui.RailNote("Presets", f"{len(self._presets)} preset JSON file(s) next to the tool.")
-        open_btn = ui.button("Open presets folder", "ghost", icons.FOLDER, str(PRESET_DIR),
-                             lambda: os.startfile(PRESET_DIR))  # type: ignore[attr-defined]
-        note.layout().addWidget(open_btn)
+        note = ui.RailNote("Video encoders", "x265 uses the CPU. NVEnc requires a compatible NVIDIA GPU.")
         self.add_rail_note(note)
         self.on_close = self._shutdown
 
     # ── pages ──────────────────────────────────────────────────────────────
     def _build_encode(self):
         s = self.settings
-        names = [p.name for p in self._presets]
-        current = s.preset_file if s.preset_file in names else (names[0] if names else "")
-        self.preset = ui.combo(names, current, "HandBrake preset JSON from the tool folder.")
+        current = VIDEO_ENCODERS.get(s.video_encoder, VIDEO_ENCODERS["x265"])
+        self.encoder = ui.combo(VIDEO_ENCODERS.values(), current, "Choose the H.265 video encoder.")
+        for index, encoder in enumerate(VIDEO_ENCODERS):
+            self.encoder.setItemData(index, encoder)
         self.container = ui.Segmented(
-            [("", "Preset default"), ("mp4", "MP4"), ("mkv", "MKV")],
-            s.output_format if s.output_format in ("mp4", "mkv") else "",
+            [("mp4", "MP4"), ("mkv", "MKV")],
+            s.output_format if s.output_format in ("mp4", "mkv") else "mkv",
         )
         self.replace = ui.OptionRow(
             "Replace original",
@@ -93,22 +90,26 @@ class HandBrakeWindow(ui.ToolWindow):
             "is meaningfully smaller.",
             s.replace_original,
         )
-        card = ui.Card("Preset", "Every file is encoded with the chosen preset.", icons.MOVIE)
-        if names:
-            card.add(ui.field("Preset", self.preset))
-        else:
-            card.add(ui.hint(f"No preset JSON files found in {PRESET_DIR}. Export one from HandBrake into that folder."))
+        self.keep_tracks = ui.OptionRow(
+            "Keep all tracks & metadata",
+            "Copies every audio track as-is, keeps every subtitle track, chapters, tags and HDR metadata. "
+            "MP4 can't hold image subtitles (PGS/VobSub) or some audio codecs; use MKV to keep everything.",
+            s.keep_all_tracks,
+        )
+        card = ui.Card("Video encoder", "Every file is encoded with the chosen video encoder.", icons.MOVIE)
+        card.add(ui.field("Video encoder", self.encoder))
         card.add(ui.field("Container", self.container,
-                          "Override the preset's container, or keep whatever it specifies."))
+                          "Choose the output container."))
+        card.add(self.keep_tracks)
         card.add(self.replace)
         return ui.page(card)
 
     def _build_tuning(self):
         s = self.settings
         self.max_side = ui.line_edit(s.max_side, "1920", "Longest side in pixels. Blank uses 1920.")
-        self.quality = ui.line_edit(s.video_quality, "preset", "Passed as -q. Lower is higher quality. Blank keeps the preset.")
-        self.framerate = ui.line_edit(s.video_framerate, "source", "Passed as -r. Blank keeps the preset/source rate.")
-        pic = ui.Card("Picture & quality", "Overrides applied on top of the preset.", icons.SPEED)
+        self.quality = ui.line_edit(s.video_quality, "default", "Passed as -q. Lower is higher quality. Blank uses HandBrake's default.")
+        self.framerate = ui.line_edit(s.video_framerate, "source", "Passed as -r. Blank preserves the source timing.")
+        pic = ui.Card("Picture & quality", "Size, quality and frame rate for the selected encoder.", icons.SPEED)
         pic.add(ui.grid_fields(
             ui.field("Max picture side (px)", self.max_side),
             ui.field("Video quality (-q)", self.quality),
@@ -138,12 +139,61 @@ class HandBrakeWindow(ui.ToolWindow):
         card = ui.Card("Encode part of each file", "Leave both blank to encode everything.", icons.CUT)
         card.add(ui.field("Unit", self.range_unit))
         card.add(ui.grid_fields(ui.field("Start", self.range_start), ui.field("End", self.range_end)))
-        return ui.page(card)
+        self.segment = ui.combo([], tip="Select a LosslessCut segment to fill the range in seconds.")
+        self.segment.currentIndexChanged.connect(self._select_segment)
+        cuts = ui.Card("LosslessCut segments", "Choose one segment for a single input video. "
+                       "Projects are detected beside the video.", icons.CUT)
+        cuts.add(ui.field("Segment", self.segment))
+        cuts.add(ui.button("Refresh projects", "ghost", icons.FILTER, "Search again for project files.",
+                           self._refresh_segments))
+        return ui.page(card, cuts)
+
+    def _files_changed(self) -> None:
+        # Do not carry a selected project's range over to a different source.
+        previous = self.segment.currentData()
+        if (previous is not None and self.range_unit.value() == RANGE_UNIT_SECONDS
+                and self.range_start.text() == str(previous.start)
+                and self.range_end.text() == str(previous.end)):
+            self.range_start.clear()
+            self.range_end.clear()
+        self.segment.blockSignals(True)
+        self.segment.setCurrentIndex(0)
+        self.segment.blockSignals(False)
+        self._refresh_segments()
+
+    def _refresh_segments(self) -> None:
+        previous = self.segment.currentData()
+        paths = self._file_paths()
+        self.segment.blockSignals(True)
+        self.segment.clear()
+        if len(paths) != 1:
+            self.segment.addItem("Add exactly one video to see its segments")
+        else:
+            segments = losslesscut_segments(paths[0])
+            if not segments:
+                self.segment.addItem("No matching project segments found")
+            else:
+                self.segment.addItem("Select a segment…")
+                for segment in segments:
+                    name = f" · {segment.name}" if segment.name else ""
+                    self.segment.addItem(
+                        f"{segment.project.name} · Segment {segment.index}{name} · "
+                        f"{segment.start:.3f}–{segment.end:.3f} s", segment)
+                    if segment == previous:
+                        self.segment.setCurrentIndex(self.segment.count() - 1)
+        self.segment.blockSignals(False)
+
+    def _select_segment(self, _index: int) -> None:
+        segment = self.segment.currentData()
+        if segment is not None:
+            self.range_unit.set_value(RANGE_UNIT_SECONDS)
+            self.range_start.setText(str(segment.start))
+            self.range_end.setText(str(segment.end))
 
     # ── running ────────────────────────────────────────────────────────────
     def _collect(self) -> Settings:
         return Settings(
-            preset_file=self.preset.currentText(),
+            video_encoder=self.encoder.currentData(),
             max_side=self.max_side.text().strip() or "1920",
             video_quality=self.quality.text().strip(),
             video_framerate=self.framerate.text().strip(),
@@ -155,6 +205,7 @@ class HandBrakeWindow(ui.ToolWindow):
             frame_range_unit=self.range_unit.value(),
             output_format=self.container.value(),
             replace_original=self.replace.isChecked(),
+            keep_all_tracks=self.keep_tracks.isChecked(),
             files_text=self.files.text(),
         )
 
@@ -169,16 +220,9 @@ class HandBrakeWindow(ui.ToolWindow):
         if not paths:
             self.toast("Add videos first")
             return
-        if not self._presets:
-            ui.dialogs.error(self, "No presets", f"No preset JSON files found in:\n{PRESET_DIR}")
-            return
         settings = self._collect()
-        preset_path = resolve_preset_path(settings.preset_file)
-        if not preset_path:
-            self.toast("Choose a preset")
-            return
         try:
-            options = build_encode_options(settings, preset_path)
+            options = build_encode_options(settings)
         except ValidationError as ex:
             ui.dialogs.error(self, "Check the settings", str(ex))
             return
@@ -186,7 +230,7 @@ class HandBrakeWindow(ui.ToolWindow):
         config_save_settings(settings)
         n = len(paths)
         self.jobs.start(
-            f"Encode · {preset_path.stem} · {n} file{'s' if n != 1 else ''}",
+            f"Encode · {VIDEO_ENCODERS[settings.video_encoder]} · {n} file{'s' if n != 1 else ''}",
             lambda emit: run_encode(paths, options, on_output=emit),
             cancel=cancel_running_jobs,
         )

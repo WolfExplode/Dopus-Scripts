@@ -7,6 +7,7 @@ previous line when progress_re says both lines are progress.
 
 from __future__ import annotations
 
+import codecs
 import re
 import subprocess
 import sys
@@ -18,6 +19,33 @@ OutputSink = Callable[[str, bool], None]
 
 def win_no_window() -> int:
     return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+
+
+def stream_lines(stream, emit: OutputSink) -> None:
+    """Pass a program's output on line by line, as soon as it arrives.
+
+    A line ending in a bare carriage return is progress, and replaces the progress line before it.
+    """
+    decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+    carry = ""
+    progress = False
+    try:
+        while True:
+            chunk = stream.read1(4096)  # read() would wait for all 4096 bytes
+            carry += decode(chunk, not chunk)
+            # A carriage return at the very end may be half of a Windows line break.
+            parts = re.split(r"(\r\n|\n|\r(?!$))" if chunk else r"(\r\n|\n|\r)", carry)
+            carry = parts.pop()
+            for line, ending in zip(parts[::2], parts[1::2]):
+                if line.strip():
+                    emit(line, progress and ending == "\r")
+                    progress = ending == "\r"
+            if not chunk:
+                break
+        if carry.strip():
+            emit(carry, False)
+    except (OSError, ValueError):  # closed while reading
+        pass
 
 
 class ProcessRunner:

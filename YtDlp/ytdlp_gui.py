@@ -94,8 +94,11 @@ class YtDlpWindow(ui.ToolWindow):
                                        s.no_cookies)
         self.impersonate = ui.OptionRow("Impersonate Chrome", "--impersonate chrome; helps with bot detection "
                                                               "(needs curl_cffi).", s.impersonate)
+        self.http_chunking = ui.OptionRow("Chunked HTTP downloads",
+                                          "Request media in 1 MiB chunks. Helps with Bilibili CDN errors.",
+                                          s.http_chunking)
         net = ui.Card("Requests", "", icons.GLOBE)
-        for w in (self.cookies, self.no_cookies, self.impersonate):
+        for w in (self.cookies, self.no_cookies, self.impersonate, self.http_chunking):
             net.add(w)
         self.overwrite = ui.OptionRow("Overwrite existing files", "--force-overwrites instead of --no-overwrites.",
                                       s.overwrite)
@@ -135,6 +138,7 @@ class YtDlpWindow(ui.ToolWindow):
             impersonate=self.impersonate.isChecked(),
             keep_console=self.keep_console.isChecked(),
             dest=self.dest.value(),
+            http_chunking=self.http_chunking.isChecked(),
         )
 
     def download(self) -> None:
