@@ -19,6 +19,7 @@ from translate_logic import (
     CONFIG_DIR,
     DEFAULT_PROVIDER,
     PROVIDERS,
+    RenameResult,
     Settings,
     build_initial_inputs_text,
     build_output_filename,
@@ -35,6 +36,8 @@ from translate_logic import (
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
+
+from launching import report  # noqa: E402
 
 import uikit as ui  # noqa: E402
 from uikit import icons  # noqa: E402
@@ -211,6 +214,7 @@ class TranslateWindow(ui.ToolWindow):
         self.inputs.changed.connect(self.sync_entries)
         self.jobs.runner.output.connect(lambda *_: self._refresh_cards())
         self.on_close = self._save
+        self.on_receive = self._take
         self.sync_entries()
 
     # ── settings page ──────────────────────────────────────────────────────
@@ -232,7 +236,7 @@ class TranslateWindow(ui.ToolWindow):
 
         self.auto_rename = ui.OptionRow(
             "Rename right after translating",
-            "Translate also renames each file. Ctrl+click in Opus always does this.", s.auto_rename)
+            "Translate also renames each file. Ctrl+click always does this.", s.auto_rename)
         self.append = ui.OptionRow(
             "Append mode",
             "Keep the original name and append the translated phrase: original + ' ' + text-only + extension.",
@@ -292,6 +296,12 @@ class TranslateWindow(ui.ToolWindow):
             forget_all_history()
             self.toast("Translation history cleared")
 
+    def _take(self, message: dict) -> None:
+        if message["paths"]:
+            self.inputs.set_paths(message["paths"])
+            self.select_page("translate")
+            QTimer.singleShot(250, self.translate)
+
     def append_mode(self) -> bool:
         return self.append.isChecked() if hasattr(self, "append") else self.settings.append_mode
 
@@ -310,7 +320,7 @@ class TranslateWindow(ui.ToolWindow):
         self.cards = {}
         if not self.entries:
             empty = ui.Card("Nothing to translate yet",
-                            "Add files above, or launch from Directory Opus with a selection.", icons.TRANSLATE)
+                            "Add files above, or select files and press the tool's button.", icons.TRANSLATE)
             self.entry_layout.addWidget(empty)
         for e in self.entries:
             card = EntryCard(e, self)
@@ -359,6 +369,7 @@ class TranslateWindow(ui.ToolWindow):
 
         def job(emit):
             ok = failed = renamed = 0
+            renames = []
             for e in pending:
                 result = translate_name(e.original, settings)
                 if result.ok:
@@ -367,8 +378,11 @@ class TranslateWindow(ui.ToolWindow):
                     ok += 1
                     emit(f"✓ {e.original}  →  {e.translation}", False)
                     if auto_rename and e.path is not None:
+                        old = e.path
                         self._apply_entry(e, append_mode)
                         if e.applied:
+                            if e.path != old:
+                                renames.append((old, e.path))
                             renamed += 1
                             emit(f"  renamed to {e.path.name}", False)
                         elif e.apply_error:
@@ -382,11 +396,11 @@ class TranslateWindow(ui.ToolWindow):
                 parts.append(f"{renamed} renamed")
             if failed:
                 parts.append(f"{failed} failed")
-            return _Result(failed == 0, ", ".join(parts) + ".")
+            return RenameResult(failed == 0, ", ".join(parts) + ".", renames)
 
         n = len(pending)
         self.jobs.start(f"Translating {n} entr{'y' if n == 1 else 'ies'} with {settings.model}", job,
-                        on_done=lambda _: self._after_translate())
+                        on_done=lambda _: self._after_translate(), inputs=[e.path for e in pending if e.path is not None])
 
     def _after_translate(self) -> None:
         self._sync_inputs_to_paths()
@@ -400,11 +414,14 @@ class TranslateWindow(ui.ToolWindow):
             self.toast("Translate entries with a file behind them first")
             return
         self.console.begin("Rename")
+        renames = []
         renamed = failed = 0
         for e in candidates:
             before = e.applied
-            old_name = e.path.name
+            old, old_name = e.path, e.path.name
             self._apply_entry(e, append_mode)
+            if e.path != old:
+                renames.append((old, e.path))
             if e.apply_error:
                 failed += 1
                 self.console.append(f"Error: {old_name}: {e.apply_error}")
@@ -417,6 +434,7 @@ class TranslateWindow(ui.ToolWindow):
         if skipped:
             parts.append(f"{skipped} skipped (no file)")
         self.console.finish(failed == 0, ", ".join(parts) + ".")
+        report("TranslateFilename", "Rename", RenameResult(failed == 0, ", ".join(parts) + ".", renames), [a for a, _ in renames])
         self._sync_inputs_to_paths()
         self._refresh_cards()
 
@@ -426,6 +444,7 @@ class TranslateWindow(ui.ToolWindow):
             self.toast("No entries have a file behind them")
             return
         self.console.begin("Revert to original names")
+        renames = []
         reverted = no_history = failed = 0
         for e in candidates:
             old_name = e.path.name
@@ -438,6 +457,8 @@ class TranslateWindow(ui.ToolWindow):
                 e.apply_error = err
                 self.console.append(f"Error: {old_name}: {err}")
                 continue
+            if new_path != e.path:
+                renames.append((e.path, new_path))
             e.path, e.applied, e.warning, e.apply_error = new_path, False, "", ""
             e.original = new_path.name
             reverted += 1
@@ -448,6 +469,7 @@ class TranslateWindow(ui.ToolWindow):
         if failed:
             parts.append(f"{failed} failed")
         self.console.finish(failed == 0, ", ".join(parts) + ".")
+        report("TranslateFilename", "Revert", RenameResult(failed == 0, ", ".join(parts) + ".", renames), [a for a, _ in renames])
         self._sync_inputs_to_paths()
         self._refresh_cards()
 
@@ -467,12 +489,6 @@ class TranslateWindow(ui.ToolWindow):
             config_save_settings(self._collect())
         except OSError:
             pass
-
-
-@dataclass
-class _Result:
-    ok: bool
-    summary: str
 
 
 def run_gui(

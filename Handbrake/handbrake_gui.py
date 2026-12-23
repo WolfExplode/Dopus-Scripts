@@ -24,6 +24,8 @@ from handbrake_logic import (
     run_encode,
 )
 
+from launching import remember
+
 import uikit as ui
 from uikit import icons
 
@@ -41,7 +43,7 @@ class HandBrakeWindow(ui.ToolWindow):
             noun="path",
         )
         self.files.set_text(files_text)
-        files_card = ui.Card("Videos", "Launch from Directory Opus, drop from Explorer, or add below.", icons.OPEN_FILE)
+        files_card = ui.Card("Videos", "Select files and press the tool's button, drop them here, or add below.", icons.OPEN_FILE)
         files_card.add(self.files, 1)
 
         console = ui.ConsolePanel(placeholder="Pick a video encoder and files, then Encode. HandBrakeCLI progress streams here.")
@@ -72,6 +74,7 @@ class HandBrakeWindow(ui.ToolWindow):
         note = ui.RailNote("Video encoders", "x265 uses the CPU. NVEnc requires a compatible NVIDIA GPU.")
         self.add_rail_note(note)
         self.on_close = self._shutdown
+        self.on_receive = lambda m: self.files.set_paths(m["paths"]) if m["paths"] else None
 
     # ── pages ──────────────────────────────────────────────────────────────
     def _build_encode(self):
@@ -87,7 +90,7 @@ class HandBrakeWindow(ui.ToolWindow):
         self.replace = ui.OptionRow(
             "Replace original",
             "After a successful encode the original goes to the Recycle Bin, but only when the new file "
-            "is meaningfully smaller.",
+            "is meaningfully smaller. Never when only a range is encoded.",
             s.replace_original,
         )
         self.keep_tracks = ui.OptionRow(
@@ -228,11 +231,13 @@ class HandBrakeWindow(ui.ToolWindow):
             return
         self.settings = settings
         config_save_settings(settings)
+        remember(CONFIG_DIR, f"Encode with {VIDEO_ENCODERS[settings.video_encoder]} to {settings.output_format.upper()}")
         n = len(paths)
         self.jobs.start(
             f"Encode · {VIDEO_ENCODERS[settings.video_encoder]} · {n} file{'s' if n != 1 else ''}",
             lambda emit: run_encode(paths, options, on_output=emit),
             cancel=cancel_running_jobs,
+            inputs=paths,
         )
 
     def _shutdown(self) -> None:

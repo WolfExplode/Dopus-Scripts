@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+import sys
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
+
+_REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
+if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
+    sys.path.insert(0, str(_REPO_SHARED))
+from launching import arguments, report  # noqa: E402
 
 DEEPSEEK_API_URL = "https://api.deepseek.com/chat/completions"
 KIMI_API_URL = "https://api.moonshot.ai/v1/chat/completions"
@@ -88,6 +94,19 @@ class TranslateResult:
     translation: str = ""
     text_only: str = ""
     error: str = ""
+
+
+@dataclass
+class RenameResult:
+    """How a batch went. See launching.report."""
+
+    ok: bool
+    summary: str
+    renames: list[tuple[Path, Path]] = field(default_factory=list)
+
+    @property
+    def files(self) -> list[Path]:
+        return [new for _, new in self.renames]
 
 
 @dataclass
@@ -457,12 +476,7 @@ def build_initial_inputs_text(
 
 
 def run_cli(argv: list[str]) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Translate file names to English via DeepSeek or Kimi.")
-    parser.add_argument("--gui", action="store_true", help="Open the GUI.")
-    parser.add_argument("--only-list", metavar="FILE", help="UTF-8 file, one path per line.")
-    parser.add_argument("--only-file", action="append", default=[], metavar="PATH")
+    parser = arguments("Translate file names to English via DeepSeek or Kimi.")
     args = parser.parse_args(argv)
 
     settings = config_load_settings()
@@ -478,12 +492,17 @@ def run_cli(argv: list[str]) -> int:
         return 1
 
     failures = 0
+    renames: list[tuple[Path, Path]] = []
     for path in paths:
         result = translate_and_maybe_rename(path, settings, rename=True, append_mode=settings.append_mode)
         if result.ok:
+            if Path(result.path) != path:
+                renames.append((path, Path(result.path)))
             note = f" ({result.warning})" if result.warning else ""
             print(f"{result.original_name} -> {result.new_name}{note}")
         else:
             failures += 1
             print(f"{result.original_name or path.name}: ERROR - {result.error}")
+    summary = f"Renamed {len(renames)}" + (f", {failures} failed" if failures else "") + "."
+    report("TranslateFilename", "Translate", RenameResult(not failures, summary, renames), paths)
     return 0 if not failures else 1

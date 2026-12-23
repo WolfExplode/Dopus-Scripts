@@ -8,14 +8,16 @@ left. Scans run on a worker thread so large trees never freeze the window.
 from __future__ import annotations
 
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from organize_logic import (
+    ACTION_TITLES,
     CHECK,
     CONFIG_DIR,
     COPY_TRANSFER_LIST_NAME,
+    JobReport,
     apply_copy_transfer,
     apply_jpg_moves,
     apply_renames,
@@ -58,11 +60,8 @@ ACCENT = "#34D399"
 
 
 @dataclass
-class Report:
-    ok: bool
-    summary: str = ""
+class Report(JobReport):
     text: str = ""
-    renames: list = field(default_factory=list)
     refresh: bool = False
 
 
@@ -128,6 +127,15 @@ class OrganizeWindow(ui.ToolWindow):
         self.add_rail_note(ui.RailNote("Tip", "Preview first. Apply always rescans, so what you see is what "
                                                "happens. Ctrl+Enter previews the open page."))
         self.on_close = self.persist
+        self.on_receive = self._take
+
+    def _take(self, message: dict) -> None:
+        if message["paths"]:
+            self.sources.set_paths(message["paths"])
+        elif message["folder"] and not self.sources.paths():
+            self.sources.set_paths([message["folder"]])
+        if message["folder"]:
+            self.target.set_value(message["folder"])
 
     # ── operations table ──────────────────────────────────────────────────
     def _operations(self) -> dict[str, Operation]:
@@ -169,7 +177,7 @@ class OrganizeWindow(ui.ToolWindow):
                 lambda r: r.planned, apply_renames, source_only=True, pre_check=need_tag,
             ),
             "untag": Operation(
-                "bracket-tag", "Scanning source paths for bracket tags",
+                "bracket-untag", "Scanning source paths for bracket tags",
                 lambda w: scan_bracket_tag_remove_all(w.source_root, only=w.only),
                 lambda r, w: format_preview_rename(
                     r, w.only, "Files to rename (remove all […] tags):\n", "no bracket tags / no change",
@@ -341,21 +349,23 @@ class OrganizeWindow(ui.ToolWindow):
             emit(f"{op.verb} {len(items)} item(s)…", False)
             out = op.apply(items)
             n, errors = out[0], out[1]
-            done = out[2] if len(out) > 2 else []
             if errors:
                 text = (f"{op.verb}: {n}\nFailed: {len(errors)}\n\n" + "\n\n".join(errors[:10]))
-                return Report(False, f"{op.verb} {n}, {len(errors)} failed", text=text, renames=done)
-            return Report(True, f"{op.verb} {n} item(s).", renames=done, refresh=True)
+                outcome = Report(False, f"{op.verb} {n}, {len(errors)} failed", text=text)
+            else:
+                outcome = Report(True, f"{op.verb} {n} item(s).", refresh=True)
+            outcome.record(op.action, out[2])
+            return outcome
 
         def done(report) -> None:
-            if isinstance(report, Report) and report.renames:
+            if isinstance(report, Report) and report.renames and op.apply is apply_renames:
                 self._remap_sources(report.renames)
             if isinstance(report, Report) and report.refresh:
                 self.preview(key)
             else:
                 self._show_report(report)
 
-        self.jobs.start(f"{op.busy} and applying…", job, on_done=done)
+        self.jobs.start(ACTION_TITLES[op.action], job, on_done=done, inputs=self.sources.paths())
 
     def _show_report(self, report) -> None:
         if isinstance(report, Report) and report.text:
@@ -398,7 +408,7 @@ class OrganizeWindow(ui.ToolWindow):
 
 
 PAGE_FOR_ACTION = {
-    "mark": "mark", "title-strip": "title", "bracket-tag": "tags", "jpg-move": "jpg", "copy-transfer": "copy",
+    "mark": "mark", "title-strip": "title", "bracket-tag": "tags", "bracket-untag": "tags", "jpg-move": "jpg", "copy-transfer": "copy",
 }
 
 

@@ -15,6 +15,7 @@ from ytdlp_logic import (
     Settings,
     config_load_settings,
     config_save_settings,
+    is_url,
     run_download,
     split_clipboard,
 )
@@ -53,10 +54,11 @@ class YtDlpWindow(ui.ToolWindow):
                       overline="From the clipboard", on_run=self.download)
         self.add_page("network", "Network", icons.GLOBE, self._build_network(), overline="Cookies & updates",
                       on_run=self.download)
-        self.add_rail_note(ui.RailNote("Ctrl+click in Opus",
+        self.add_rail_note(ui.RailNote("Ctrl+click the button",
                                        "Downloads the clipboard URL straight away with these settings, "
                                        "into the current folder."))
         self.on_close = self._save
+        self.on_receive = self._take
 
     def _build_download(self, url: str, extra: str, dest: str):
         s = self.settings
@@ -124,6 +126,14 @@ class YtDlpWindow(ui.ToolWindow):
         if not url and not extra:
             self.toast("The clipboard has no text")
 
+    def _take(self, message: dict) -> None:
+        if message["folder"]:
+            self.dest.set_value(message["folder"])
+        url, extra = split_clipboard(QApplication.clipboard().text())
+        if is_url(url):
+            self.url.setText(url)
+            self.extra.setText(extra)
+
     def _collect(self) -> Settings:
         return Settings(
             audio=self.mode.value() == "audio",
@@ -176,7 +186,7 @@ def run_gui(dest: str = "") -> None:
     app = ui.create_app("YtDlpTool", ACCENT)
     settings = config_load_settings()
     url, extra = split_clipboard(app.clipboard().text())
-    if not url.lower().startswith(("http://", "https://")):
+    if not is_url(url):
         url = ""  # clipboard held something else; don't prefill it
     win = YtDlpWindow(settings, os.path.normpath(dest) if dest else "", url, extra)
     win.restore_ui("download")

@@ -34,6 +34,8 @@ from ffmpeg_logic import (
     shutdown_ffmpeg_tool,
 )
 
+from launching import remember
+
 import uikit as ui
 from uikit import icons
 
@@ -89,7 +91,7 @@ class FFmpegWindow(ui.ToolWindow):
             noun="path",
         )
         self.files.set_text(files_text)
-        files_card = ui.Card("Files", "Launch from Directory Opus, drop from Explorer, or add below.", icons.OPEN_FILE)
+        files_card = ui.Card("Files", "Select files and press the tool's button, drop them here, or add below.", icons.OPEN_FILE)
         files_card.add(self.files, 1)
 
         console = ui.ConsolePanel(placeholder="Pick an action. FFmpeg output streams here while a job runs.")
@@ -102,7 +104,7 @@ class FFmpegWindow(ui.ToolWindow):
             console=console,
         )
         self.jobs = ui.JobHost(self, console)
-        self.last_note = ui.RailNote("Ctrl+click in Opus", "")
+        self.last_note = ui.RailNote("Repeat last job", "")
         self.add_rail_note(self.last_note)
         self._update_last_note()
 
@@ -123,6 +125,7 @@ class FFmpegWindow(ui.ToolWindow):
 
         self.files.changed.connect(self._on_files_changed)
         self.on_close = self._shutdown
+        self.on_receive = lambda m: self.files.set_paths(m["paths"]) if m["paths"] else None
         self._sync_formats()
         self._autofill_cut_end()
         self._update_cut_duration()
@@ -391,7 +394,7 @@ class FFmpegWindow(ui.ToolWindow):
 
     def _update_last_note(self) -> None:
         title = ACTION_TITLES.get(self.settings.last_action, self.settings.last_action)
-        self.last_note.set_text(f"Repeats the last action on the selection:\n{title}")
+        self.last_note.set_text(f"Ctrl+click the tool's button to run this on the selection:\n{title}")
 
     def run(self, action: str) -> None:
         if self.jobs.is_running():
@@ -430,12 +433,14 @@ class FFmpegWindow(ui.ToolWindow):
 
         self.settings = settings
         config_save_settings(settings, last_action=action)
+        remember(CONFIG_DIR, ACTION_TITLES.get(action, action))
         self._update_last_note()
         n = len(paths)
         self.jobs.start(
             f"{ACTION_TITLES.get(action, action)} · {n} file{'s' if n != 1 else ''}",
             lambda emit: run_action(action, paths, settings, on_output=emit),
             cancel=cancel_running_jobs,
+            inputs=paths,
         )
 
     def _copy_chapters(self) -> None:

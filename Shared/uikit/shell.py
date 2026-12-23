@@ -34,7 +34,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .app import apply_dark_title_bar, glyph_icon, palette
+import launching
+
+from .app import apply_dark_title_bar, glyph_icon, palette, tool_id
 from .console import ConsolePanel
 from .theme import ICON_FONT
 from .widgets import glyph_pixmap, label
@@ -131,6 +133,9 @@ class ToolWindow(QMainWindow):
         self._pages: dict[str, _Page] = {}
         self._order: list[str] = []
         self.on_close: Optional[Callable[[], None]] = None
+        # Gets {"paths", "folder", "page"} when the file manager hands this open window a selection.
+        self.on_receive: Optional[Callable[[dict], None]] = None
+        self._server = None
         p = palette()
 
         root = QWidget()
@@ -309,6 +314,72 @@ class ToolWindow(QMainWindow):
         self._toast.show()
         self._toast_timer.start(ms)
 
+    # ---- handing over ---------------------------------------------------
+    def _listen(self) -> None:
+        from PySide6.QtNetwork import QLocalServer
+
+        if self._server is None:
+            self._server = QLocalServer(self)
+            self._server.setSocketOptions(QLocalServer.UserAccessOption)
+            self._server.newConnection.connect(self._connected)
+        if not self._server.isListening():
+            self._server.listen(launching.pipe_name(tool_id()))
+
+    def set_busy(self, busy: bool) -> None:
+        """A busy window takes no new selection, so that the next click opens another window."""
+        if self._server is None:
+            return
+        if busy:
+            self._server.close()
+        else:
+            self._listen()
+
+    def _connected(self) -> None:
+        while (sock := self._server.nextPendingConnection()) is not None:
+            data = bytearray()
+            sock.readyRead.connect(lambda s=sock, d=data: d.extend(bytes(s.readAll())))
+
+            def finish(s=sock, d=data) -> None:
+                d.extend(bytes(s.readAll()))
+                s.deleteLater()
+                message = launching.read_message(bytes(d))
+                if message is not None:
+                    self._receive(message)
+
+            sock.disconnected.connect(finish)
+            data.extend(bytes(sock.readAll()))
+            if sock.state() == sock.LocalSocketState.UnconnectedState:  # it had left before anyone listened
+                sock.disconnected.disconnect(finish)
+                finish()
+
+    def _receive(self, message: dict) -> None:
+        launching.connect()
+        if message["page"]:
+            self.select_page(message["page"])
+        if self.on_receive is not None:
+            self.on_receive(message)
+        n = len(message["paths"])
+        if n:
+            self.toast(f"Now showing {n} selected item{'s' if n != 1 else ''}")
+        self.come_forward()
+
+    def come_forward(self) -> None:
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
+        try:  # Windows keeps a background program behind the others, unless it is on top for a moment
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            hwnd = wintypes.HWND(int(self.winId()))
+            for after in (-1, -2):  # HWND_TOPMOST, HWND_NOTOPMOST
+                user32.SetWindowPos(hwnd, wintypes.HWND(after), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010)
+            user32.SetForegroundWindow(hwnd)
+        except (AttributeError, OSError):
+            pass
+
     # ---- persistence ----------------------------------------------------
     def restore_ui(self, page: str = "", fallback_page: str = "") -> None:
         """Restore geometry/splitters. Opens `page` if given, else the page open
@@ -361,6 +432,8 @@ class ToolWindow(QMainWindow):
         self.show()
         self.centralWidget().setFocus()
         out = os.environ.get("UIKIT_SNAPSHOT", "").strip()
+        if not out:
+            self._listen()
         if out:
             def shoot() -> None:
                 folder = Path(out)
@@ -380,6 +453,8 @@ class ToolWindow(QMainWindow):
         super().showEvent(e)
 
     def closeEvent(self, e):  # noqa: N802
+        if self._server is not None:
+            self._server.close()
         if self.on_close is not None:
             try:
                 self.on_close()

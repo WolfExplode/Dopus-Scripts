@@ -1,6 +1,6 @@
 # Dopus-Scripts
 
-Directory Opus buttons backed by small Python desktop tools. Every tool is its own
+Small Python desktop tools, started from Tandem or from Directory Opus buttons. Every tool is its own
 window built on one shared PySide6 UI kit, so they all look and behave the same:
 a rail of pages on the left, the page's options in the middle, and an activity
 log on the right that streams the underlying program's output.
@@ -21,9 +21,11 @@ The other `UserCommands/*.js` buttons launch external programs and have no UI of
 
 Common behaviour:
 
-- **Click** in Opus opens the window with the selection loaded. **Ctrl+click** repeats the
-  last action headlessly (FFmpeg, HandBrake, Image Converter, Organize), renames straight
-  away (Translate) or downloads the clipboard URL (yt-dlp).
+- **Click** opens the window with the selection loaded. **Ctrl+click** repeats the
+  last action headlessly (FFmpeg, HandBrake, Image Converter, Organize, and Pinterest from
+  Tandem), renames straight away (Translate) or downloads the clipboard URL (yt-dlp).
+  A repeat never falls back to an older file list.
+- Existing files are never overwritten: a new file gets `_1`, `_2` … if its name is taken.
 - Drop files or folders from Explorer onto any file list; Ctrl+V pastes paths; Delete removes
   the selected rows; double-click shows a file in Explorer.
 - **Ctrl+Enter** runs the open page's main action; **Ctrl+1…9** switches pages.
@@ -31,6 +33,19 @@ Common behaviour:
   Converter also remove the half-written output.
 - Settings live in `%APPDATA%\<ToolName>\settings.json`; window size, splitters and the
   last page are kept in `ui.json` next to it.
+
+## Working with Tandem
+
+All tools share `Shared/launching.py`, which describes the details:
+
+- **Same options:** `--gui`, `--repeat`, `--only-list FILE` and `--only-file PATH`.
+- **Handing over:** clicking the button again gives the new selection to the open window.
+  A window that is running a job is left alone, and a second one opens.
+- **Results:** when a job ends, Tandem hears what was made or renamed, so it can select the
+  new files and undo them. Tools started from Opus skip this.
+
+To add a tool, use `launching.arguments()` in its start-up script, set `on_receive` on its
+window, and give its job results `files`, `made` or `renames`.
 
 ## Setup
 
@@ -66,6 +81,7 @@ Shared/
     paths.py          PathList (drag-and-drop file list), PathField, file pickers
     console.py        ConsolePanel: streaming log with status pill, progress and Stop
     jobs.py           JobRunner / JobHost: run work on a thread, stream output, report results
+  launching.py        options, handing over a selection, and results: the same for every tool
   console_out.py      print job output; repeats a window's activity log to Tandem's console
   process_runner.py   run a console program with live output and cancel (downloaders)
   recycle_delete.py   send files to the Recycle Bin

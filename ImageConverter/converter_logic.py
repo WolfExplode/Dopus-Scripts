@@ -19,6 +19,7 @@ from typing import Callable, Optional
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
+from launching import arguments, free_path, report
 from recycle_delete import recycle_delete
 
 DEFAULT_MAGICK_BIN_DIR = (
@@ -152,6 +153,7 @@ class Settings:
     resize_height: str = ""
     resize_preserve_aspect: bool = True
     files_text: str = ""
+    last_action: str = "convert"  # or "resize"
 
 
 @dataclass
@@ -161,6 +163,8 @@ class ConvertResult:
     log: list[str] = field(default_factory=list)
     converted: int = 0
     failed: int = 0
+    files: list[Path] = field(default_factory=list)  # see launching.report
+    made: list[Path] = field(default_factory=list)
 
 
 def file_ext_lower(path: Path | str) -> str:
@@ -335,6 +339,7 @@ def config_load_settings() -> Settings:
         resize_height=resize_height,
         resize_preserve_aspect=bool(data.get("resize_preserve_aspect", True)),
         files_text=str(data.get("files_text") or ""),
+        last_action="resize" if data.get("last_action") == "resize" else "convert",
     )
 
 
@@ -355,6 +360,7 @@ def config_save_settings(settings: Settings) -> None:
     data["resize_height"] = settings.resize_height
     data["resize_preserve_aspect"] = settings.resize_preserve_aspect
     data["files_text"] = settings.files_text
+    data["last_action"] = settings.last_action
     try:
         config_write(data)
     except OSError:
@@ -489,6 +495,14 @@ def build_magick_encode_args(settings: Settings) -> str:
 def output_path_for_input(input_path: Path, settings: Settings) -> Path:
     ext = OUTPUT_FORMATS[settings.output_format]["ext"]
     return input_path.with_suffix(ext)
+
+
+def plan_outputs(wanted: list[Path]) -> list[Path]:
+    """A free name for each, so that no file is replaced and no two pictures get one name."""
+    out: list[Path] = []
+    for path in wanted:
+        out.append(free_path(path, out))
+    return out
 
 
 def max_dimension_box(key: str) -> tuple[int, int] | None:
@@ -783,8 +797,8 @@ def cancel_running_jobs() -> None:
 
 
 def _discard_if_killed(rc: int, input_path: Path, output_path: Path) -> None:
-    """Remove the half-written output of an encoder killed by cancel_running_jobs()."""
-    if rc != 0 and _cancel_requested.is_set() and output_path != input_path and output_path.is_file():
+    """Remove the half-written output of an encoder that failed or was stopped."""
+    if rc != 0 and output_path != input_path and output_path.is_file():
         try:
             output_path.unlink()
         except OSError:
@@ -938,13 +952,17 @@ def run_convert(
 
     ok = 0
     fail = 0
+    files: list[Path] = []
+    made: list[Path] = []
     cancel_event = threading.Event()
     _cancel_requested.clear()
 
+    outputs = plan_outputs([output_path_for_input(p, settings) for p in inputs])
+
     def convert_one(i: int, input_path: Path) -> tuple[int, Path, Path, int]:
         if cancel_event.is_set() or _cancel_requested.is_set():
-            return i, input_path, output_path_for_input(input_path, settings), MAGICK_EXIT_CONTROL_C
-        output_path = output_path_for_input(input_path, settings)
+            return i, input_path, outputs[i], MAGICK_EXIT_CONTROL_C
+        output_path = outputs[i]
         emit(f"convert [{i + 1}/{total}]: {input_path.name} → {output_path.name}")
         worker_emit: OutputSink = (lambda t, r: emit(t, False)) if workers_count > 1 else emit
         if use_cjxl:
@@ -973,7 +991,7 @@ def run_convert(
                     f.cancel()
                 msg = f"Conversion cancelled.\n\nStopped after:\n{input_path}"
                 emit(f"convert: cancelled (exit {rc})")
-                error_result = ConvertResult(False, msg, log, ok, fail)
+                error_result = ConvertResult(False, msg, log, ok, fail, files, made)
                 break
 
             if rc != 0:
@@ -983,11 +1001,14 @@ def run_convert(
                     f.cancel()
                 msg = f"magick exited with code {rc}.\n\nStopped after:\n{input_path}"
                 emit(f"convert: failed (exit {rc}): {input_path}")
-                error_result = ConvertResult(False, msg, log, ok, fail)
+                error_result = ConvertResult(False, msg, log, ok, fail, files, made)
                 break
 
             ok += 1
             emit(f"convert: OK → {output_path}")
+            files.append(output_path)
+            if not settings.replace_source:
+                made.append(output_path)
 
             if settings.replace_source and output_path.is_file() and input_path.is_file():
                 recycle_delete(input_path)
@@ -1001,7 +1022,7 @@ def run_convert(
 
     summary = f"Converted {ok} file(s) to {fmt['label']}."
     emit(f"convert: done. {summary}")
-    return ConvertResult(True, summary, log, ok, fail)
+    return ConvertResult(True, summary, log, ok, fail, files, made)
 
 
 def run_resize(
@@ -1057,14 +1078,17 @@ def run_resize(
 
     ok = 0
     fail = 0
+    files: list[Path] = []
+    made: list[Path] = []
     cancel_event = threading.Event()
     _cancel_requested.clear()
 
+    outputs = plan_outputs([p.with_name(p.stem + "_resized" + p.suffix) for p in inputs])
+
     def resize_one(i: int, input_path: Path) -> tuple[int, Path, Path, int]:
         if cancel_event.is_set() or _cancel_requested.is_set():
-            output_path = input_path.parent / (input_path.stem + "_resized" + input_path.suffix)
-            return i, input_path, output_path, MAGICK_EXIT_CONTROL_C
-        output_path = input_path.parent / (input_path.stem + "_resized" + input_path.suffix)
+            return i, input_path, outputs[i], MAGICK_EXIT_CONTROL_C
+        output_path = outputs[i]
         emit(f"resize [{i + 1}/{total}]: {input_path.name} → {output_path.name}")
         worker_emit: OutputSink = (lambda t, r: emit(t, False)) if workers_count > 1 else emit
         rc = _run_magick(magick, input_path, resize_arg, "", output_path, worker_emit, thread_limit)
@@ -1088,7 +1112,7 @@ def run_resize(
                     f.cancel()
                 msg = f"Resize cancelled.\n\nStopped after:\n{input_path}"
                 emit(f"resize: cancelled (exit {rc})")
-                error_result = ConvertResult(False, msg, log, ok, fail)
+                error_result = ConvertResult(False, msg, log, ok, fail, files, made)
                 break
 
             if rc != 0:
@@ -1098,35 +1122,24 @@ def run_resize(
                     f.cancel()
                 msg = f"magick exited with code {rc}.\n\nStopped after:\n{input_path}"
                 emit(f"resize: failed (exit {rc}): {input_path}")
-                error_result = ConvertResult(False, msg, log, ok, fail)
+                error_result = ConvertResult(False, msg, log, ok, fail, files, made)
                 break
 
             ok += 1
             emit(f"resize: OK → {output_path}")
-
-            if settings.replace_source and output_path.is_file() and input_path.is_file():
-                recycle_delete(input_path)
-                if input_path.is_file():
-                    emit(f"resize: could not recycle source: {input_path}")
-                else:
-                    emit(f"resize: recycled source: {input_path}")
+            files.append(output_path)
+            made.append(output_path)
 
     if error_result is not None:
         return error_result
 
     summary = f"Resized {ok} file(s) to {target_description}."
     emit(f"resize: done. {summary}")
-    return ConvertResult(True, summary, log, ok, fail)
+    return ConvertResult(True, summary, log, ok, fail, files, made)
 
 
 def run_cli(argv: list[str]) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="Image converter (ImageMagick).")
-    parser.add_argument("--gui", action="store_true", help="Open the GUI.")
-    parser.add_argument("--repeat", action="store_true", help="Convert with last saved settings.")
-    parser.add_argument("--only-list", metavar="FILE", help="UTF-8 file, one path per line.")
-    parser.add_argument("--only-file", action="append", default=[], metavar="PATH")
+    parser = arguments("Image converter (ImageMagick, cjxl, texconv).")
     parser.add_argument("--tab-folder", metavar="DIR", help="Tab folder when nothing is selected.")
     args = parser.parse_args(argv)
 
@@ -1142,13 +1155,14 @@ def run_cli(argv: list[str]) -> int:
         return 0
 
     paths_text = build_initial_files_text(
-        settings.files_text,
+        "",
         args.only_list,
         args.only_file or None,
         args.tab_folder,
     )
     if not paths_text.strip():
-        paths_text = settings.files_text
+        print("Select the pictures first.", file=sys.stderr)
+        return 2
     from console_out import ConsoleOut
 
     out = ConsoleOut()
@@ -1158,7 +1172,8 @@ def run_cli(argv: list[str]) -> int:
         shown.add(text)
         out.emit(text, replace_last)
 
-    result = run_convert(
+    resize = args.repeat and settings.last_action == "resize"
+    result = (run_resize if resize else run_convert)(
         paths_text,
         settings,
         tab_folder=args.tab_folder,
@@ -1169,4 +1184,5 @@ def run_cli(argv: list[str]) -> int:
             out.emit(line)
     out.emit(result.summary, tone="ok" if result.ok else "error")
     out.end()
+    report("ImageConverter", "Resize pictures" if resize else "Convert pictures", result, paths_text.splitlines())
     return 0 if result.ok else 1

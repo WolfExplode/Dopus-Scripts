@@ -18,6 +18,7 @@ import json5
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
+from launching import free_path, report
 from recycle_delete import safe_delete as _safe_delete
 
 OutputSink = Callable[[str, bool], None]
@@ -69,6 +70,8 @@ class ActionResult:
     ok: bool
     summary: str
     log: list[str] = field(default_factory=list)
+    files: list[Path] = field(default_factory=list)  # see launching.report
+    made: list[Path] = field(default_factory=list)
 
 
 # --- settings persistence ---
@@ -661,8 +664,8 @@ def _paths_equal_ignore_case(a: Path, b: Path) -> bool:
 def output_path_for_input(input_path: Path, out_ext: str) -> Path:
     candidate = input_path.with_suffix(out_ext)
     if _paths_equal_ignore_case(candidate, input_path):
-        return input_path.with_name(input_path.stem + "_hb" + out_ext)
-    return candidate
+        candidate = input_path.with_name(input_path.stem + "_hb" + out_ext)
+    return free_path(candidate)  # HandBrake would replace a file with that name without asking
 
 
 def _size_reduction_exceeds_replace_threshold(input_path: Path, output_path: Path) -> bool:
@@ -826,6 +829,8 @@ def run_encode(
 ) -> ActionResult:
     _reset_cancel_flag()
     log: list[str] = []
+    files: list[Path] = []
+    made: list[Path] = []
 
     def emit(text: str) -> None:
         log.append(text)
@@ -844,10 +849,14 @@ def run_encode(
         f"output {out_ext})"
     )
 
+    replace = options.replace_original and options.frame_range is None
+    if options.replace_original and not replace:
+        emit("HandBrake: keeping the originals, because only a part of each is encoded.")
+
     for input_path in paths:
         if _cancelled():
             emit("Cancelled.")
-            return ActionResult(False, "Cancelled.", log)
+            return ActionResult(False, "Cancelled.", log, files, made)
         output_path = output_path_for_input(input_path, out_ext)
         quality, framerate = overrides_for_input(
             input_path, options.video_quality, options.video_framerate, options.small_file_rule
@@ -869,14 +878,15 @@ def run_encode(
         if rc == HANDBRAKE_EXIT_CONTROL_C:
             emit(f"HandBrakeCLI: cancelled or interrupted (exit {rc}). Stopped after:\n{input_path}")
             delete_incomplete_output(output_path, log)
-            return ActionResult(False, "Cancelled.", log)
+            return ActionResult(False, "Cancelled.", log, files, made)
         if rc != 0:
             delete_incomplete_output(output_path, log)
             return ActionResult(
-                False, f"HandBrakeCLI exited with code {rc}.\n\nStopped after:\n{input_path}", log
+                False, f"HandBrakeCLI exited with code {rc}.\n\nStopped after:\n{input_path}", log, files, made
             )
 
-        if options.replace_original:
+        kept = True
+        if replace:
             if not _size_reduction_exceeds_replace_threshold(input_path, output_path):
                 in_mb = input_path.stat().st_size / (1024 * 1024)
                 out_mb = output_path.stat().st_size / (1024 * 1024)
@@ -886,14 +896,24 @@ def run_encode(
                     f"Keeping original and output beside it: {input_path.name} "
                     f"({in_mb:.1f} MB -> {out_mb:.1f} MB, {output_path.name})"
                 )
-            elif not replace_original_with_output(input_path, output_path, log):
-                return ActionResult(
-                    False, f"Encode finished but could not replace the original file.\n\n{input_path}", log
-                )
+            else:
+                before = len(log)
+                replaced = replace_original_with_output(input_path, output_path, log)
+                for line in log[before:]:
+                    if on_output:
+                        on_output(line, False)
+                if not replaced:
+                    return ActionResult(
+                        False, f"Encode finished but could not replace the original file.\n\n{input_path}", log, files, made
+                    )
+                kept = False
+        files.append(output_path if output_path.is_file() else input_path)
+        if kept:
+            made.append(output_path)
 
     summary = f"HandBrake: finished {len(paths)} file(s)."
     emit(summary)
-    return ActionResult(True, summary, log)
+    return ActionResult(True, summary, log, files, made)
 
 
 # --- CLI (headless "repeat last settings") ---
@@ -919,4 +939,5 @@ def run_repeat_last(only_list: Optional[str], only_files: Optional[list[str]]) -
     _delete_only_list_file(only_list)
     out.emit(result.summary, tone="ok" if result.ok else "error")
     out.end()
+    report("HandBrakeTool", "HandBrake: encode", result, paths)
     return 0 if result.ok else 1

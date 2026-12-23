@@ -14,14 +14,17 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.request
-from dataclasses import asdict, dataclass, fields, replace
+from dataclasses import asdict, dataclass, field, fields, replace
 from pathlib import Path
 from typing import Callable, Optional
 
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
+from console_out import ConsoleOut  # noqa: E402
+from launching import report  # noqa: E402
 from process_runner import ProcessRunner  # noqa: E402
 
 OutputSink = Callable[[str, bool], None]
@@ -53,6 +56,8 @@ class Settings:
 class DownloadResult:
     ok: bool
     summary: str
+    files: list[Path] = field(default_factory=list)  # see launching.report
+    made: list[Path] = field(default_factory=list)
 
 
 # ── settings ──────────────────────────────────────────────────────────────
@@ -169,6 +174,10 @@ def split_clipboard(text: str) -> tuple[str, str]:
     if parsed is not None:
         return parsed
     return (text or "").strip(), ""
+
+
+def is_url(text: str) -> bool:
+    return text.lower().startswith(("http://", "https://"))
 
 
 def read_clipboard_text() -> str:
@@ -381,31 +390,41 @@ def run_download(
              "Continuing without the Impersonate Chrome option (requires curl_cffi).", False)
         settings = replace(settings, impersonate=False)
 
+    started = time.time()
+    files: list[Path] = []
     fd, url_file = tempfile.mkstemp(prefix="yt-dlp-url-", suffix=".txt")
+    names_file = Path(url_file + ".names")  # yt-dlp writes down where each file ended up
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(url + "\n")
         use_cookies = settings.firefox_cookies and not settings.no_cookies
+        last = ["--print-to-file", "after_move:filepath", str(names_file).replace("%", "%%"), "--batch-file", url_file]
         args = build_args(settings, extra_args, with_cookies=use_cookies)
-        rc = runner.run([*cmd, *args, "--batch-file", url_file], cwd=dest)
+        rc = runner.run([*cmd, *args, *last], cwd=dest)
         if rc != 0 and use_cookies and not runner.cancelled:
             emit("", False)
             emit(f"Warning: yt-dlp failed (exit {rc}); retrying without browser cookies…", False)
-            rc = runner.run([*cmd, *build_args(settings, extra_args, with_cookies=False), "--batch-file", url_file],
+            rc = runner.run([*cmd, *build_args(settings, extra_args, with_cookies=False), *last],
                             cwd=dest)
+        if names_file.is_file():
+            names = names_file.read_text(encoding="utf-8", errors="replace").splitlines()
+            files = [p for p in dict.fromkeys(Path(dest) / n for n in names if n.strip()) if p.is_file()]
     finally:
-        try:
-            os.remove(url_file)
-        except OSError:
-            pass
+        for temp in (url_file, names_file):
+            try:
+                os.remove(temp)
+            except OSError:
+                pass
+    # A file that was there already is only skipped, so it doesn't count as made.
+    made = [p for p in files if getattr(p.stat(), "st_birthtime", p.stat().st_ctime) >= started - 1]
     if runner.cancelled:
-        return DownloadResult(False, "Download cancelled.")
+        return DownloadResult(False, "Download cancelled.", files, made)
     if rc == 0:
-        return DownloadResult(True, "Download finished.")
-    return DownloadResult(False, f"yt-dlp exited with code {rc}.")
+        return DownloadResult(True, "Download finished.", files, made)
+    return DownloadResult(False, f"yt-dlp exited with code {rc}.", files, made)
 
 
-# ── headless (Ctrl+click in Opus) ─────────────────────────────────────────
+# ── headless (Ctrl+click) ─────────────────────────────────────────
 
 
 def _move_console_bottom_right() -> None:
@@ -431,19 +450,22 @@ def _move_console_bottom_right() -> None:
 
 def run_repeat(dest: str) -> int:
     """Download the clipboard URL with the saved settings, printing to this console."""
-    _move_console_bottom_right()
+    own_console = not os.environ.get("TANDEM_CONSOLE")  # otherwise it stays open by itself
+    if own_console:
+        _move_console_bottom_right()
     settings = config_load_settings()
     url, extra = split_clipboard(read_clipboard_text())
-    if not url:
+    if not is_url(url):
         print("No URL in the clipboard. Copy a URL or a yt-dlp command first.")
-        input("Press Enter to close")
+        if own_console:
+            input("Press Enter to close")
         return 2
 
-    def emit(text: str, replace_last: bool) -> None:
-        print(("\r" + text) if replace_last else ("\n" + text), end="", flush=True)
-
-    result = run_download(url, dest or settings.dest, settings, extra, Runner(emit))
-    print("\n\n" + result.summary)
-    if settings.keep_console or not result.ok:
+    out = ConsoleOut()
+    result = run_download(url, dest or settings.dest, settings, extra, Runner(out.emit))
+    out.emit(result.summary, tone="ok" if result.ok else "error")
+    out.end()
+    report("YtDlpTool", "Download", result)
+    if own_console and (settings.keep_console or not result.ok):
         input("Press Enter to close")
     return 0 if result.ok else 1

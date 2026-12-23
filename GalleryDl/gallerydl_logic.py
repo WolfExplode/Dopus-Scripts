@@ -20,6 +20,8 @@ from typing import Callable, Optional
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
+from console_out import ConsoleOut  # noqa: E402
+from launching import report  # noqa: E402
 from process_runner import ProcessRunner  # noqa: E402
 
 OutputSink = Callable[[str, bool], None]
@@ -186,3 +188,14 @@ def run_scrape(url: str, cookies: bool, runner: ProcessRunner) -> JobResult:
     if runner.cancelled:
         return JobResult(False, "Scrape cancelled.")
     return JobResult(rc == 0, "Scrape finished." if rc == 0 else f"gallery-dl exited with code {rc}.")
+
+
+def run_repeat() -> int:
+    """Scrape the board chosen last, printing to this console."""
+    settings = config_load_settings()
+    out = ConsoleOut()
+    result = run_scrape(settings.board_url or PROFILES[settings.profile][1], settings.firefox_cookies, ProcessRunner(out.emit))
+    out.emit(result.summary, tone="ok" if result.ok else "error")
+    out.end()
+    report("GalleryDlPinterest", "Scrape", result)
+    return 0 if result.ok else 1

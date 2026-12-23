@@ -6,9 +6,13 @@ import queue
 import threading
 import traceback
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from PySide6.QtCore import QObject, QTimer, Signal
+
+from launching import report
+
+from .app import tool_id
 
 OutputSink = Callable[[str, bool], None]
 
@@ -88,7 +92,8 @@ class JobHost(QObject):
 
     Starts a job with a console header, streams its output, disables the
     registered action widgets while it runs and reports the result
-    (anything with .ok / .summary, or a JobError).
+    (anything with .ok / .summary, or a JobError) here and to Tandem.
+    What else a result can carry is described in launching.py.
     """
 
     def __init__(self, window, console, parent: Optional[QObject] = None):
@@ -100,6 +105,8 @@ class JobHost(QObject):
         self.runner.finished.connect(self._done)
         self._locked: list = []
         self._on_done: Optional[Callable[[Any], None]] = None
+        self._title = ""
+        self._inputs: list = []
 
     def lock_while_running(self, *widgets) -> None:
         self._locked.extend(widgets)
@@ -114,17 +121,22 @@ class JobHost(QObject):
         *,
         cancel: Optional[Callable[[], None]] = None,
         on_done: Optional[Callable[[Any], None]] = None,
+        inputs: Iterable[Any] = (),
     ) -> bool:
         if self.runner.is_running():
             self.window.toast("A job is already running")
             return False
         self._on_done = on_done
+        self._title, self._inputs = title, list(inputs)
+        self.window.set_busy(True)
         self.console.begin(title, cancel)
         for w in self._locked:
             w.setEnabled(False)
         return self.runner.start(fn)
 
     def _done(self, result: Any) -> None:
+        self.window.set_busy(False)
+        report(tool_id(), self._title, result, self._inputs)
         for w in self._locked:
             w.setEnabled(True)
         if isinstance(result, JobError):

@@ -24,6 +24,7 @@ if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
 
 import uikit as ui  # noqa: E402
+from launching import remember  # noqa: E402
 from process_runner import ProcessRunner  # noqa: E402
 from uikit import icons  # noqa: E402
 
@@ -115,6 +116,7 @@ class GalleryDlWindow(ui.ToolWindow):
 
     def scrape(self) -> None:
         url = self.board.currentData() or PROFILES[self._profile_index()][1]
+        remember(CACHE_DIR, f"Scrape {self.board.currentText()} of {PROFILES[self._profile_index()][0]}")
         self._start(f"Scrape · {self.board.currentText()}", lambda s, r: run_scrape(url, s.firefox_cookies, r))
 
     def _open_root(self) -> None:

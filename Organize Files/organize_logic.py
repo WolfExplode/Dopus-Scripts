@@ -9,9 +9,14 @@ import shutil
 import sys
 import unicodedata
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+
+_REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
+if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
+    sys.path.insert(0, str(_REPO_SHARED))
+from launching import remember, report  # noqa: E402
 
 CHECK = "\u2714"  # HEAVY CHECK MARK ✔
 
@@ -29,10 +34,34 @@ _TRAILING_BRACKET_TAG_END = re.compile(r"(?:\s?)\[([^\]]*)\]\Z")
 CONFIG_DIR = Path(os.environ.get("APPDATA", "")) / "OrganizeFiles"
 CONFIG_PATH = CONFIG_DIR / "settings.json"
 
-LAST_ACTIONS = ("mark", "title-strip", "bracket-tag", "jpg-move", "copy-transfer")
+LAST_ACTIONS = ("mark", "title-strip", "bracket-tag", "bracket-untag", "jpg-move", "copy-transfer")
 LAST_MODES = ("preview", "apply")
 DEFAULT_LAST_ACTION = "mark"
 DEFAULT_LAST_MODE = "preview"
+
+
+ACTION_TITLES = {
+    "mark": "Add match marks", "title-strip": "Clean up titles", "bracket-tag": "Add the filename tag",
+    "bracket-untag": "Remove filename tags", "jpg-move": "Move JPGs to the target", "copy-transfer": "Copy videos from the list",
+}
+
+
+@dataclass
+class JobReport:
+    """See launching.report."""
+
+    ok: bool
+    summary: str = ""
+    files: list[Path] = field(default_factory=list)
+    made: list[Path] = field(default_factory=list)
+    renames: list[tuple[Path, Path]] = field(default_factory=list)
+
+    def record(self, action: str, pairs: list[tuple[Path, Path]]) -> None:
+        self.files = [new for _, new in pairs]
+        if action == "copy-transfer":
+            self.made = self.files
+        else:
+            self.renames = pairs
 
 
 def normalize_strip_chars(strip_chars: str) -> str:
@@ -76,6 +105,7 @@ def config_record_last(action: str, mode: str) -> None:
     data = config_read()
     data["last_action"] = action
     data["last_mode"] = mode
+    remember(CONFIG_DIR, ACTION_TITLES[action])
     try:
         config_write(data)
     except OSError:
@@ -739,14 +769,9 @@ def build_initial_source_text(
     if from_dopus:
         return "\n".join(from_dopus)
 
-    lines: list[str] = []
-    for ln in saved_source.splitlines():
-        s = ln.strip()
-        if s:
-            lines.append(s)
-    if initial_source and str(initial_source).strip():
-        lines.append(str(initial_source).strip())
-    return "\n".join(dedupe_path_lines(lines))
+    if initial_source and str(initial_source).strip():  # the folder on screen, not the one from last time
+        return str(initial_source).strip()
+    return "\n".join(dedupe_path_lines([ln.strip() for ln in saved_source.splitlines() if ln.strip()]))
 
 
 def iter_files_in_tree(root: Path, only: Optional[set[Path]] = None):
@@ -916,9 +941,9 @@ def scan_jpg_moves(
 
 def _apply_file_pairs(
     pairs: list[tuple[Path, Path]], *, copy: bool
-) -> tuple[int, list[str]]:
+) -> tuple[int, list[str], list[tuple[Path, Path]]]:
     errors: list[str] = []
-    n = 0
+    done: list[tuple[Path, Path]] = []
     for src, dst in pairs:
         try:
             dst.parent.mkdir(parents=True, exist_ok=True)
@@ -926,13 +951,13 @@ def _apply_file_pairs(
                 shutil.copy2(os.fspath(src), os.fspath(dst))
             else:
                 shutil.move(os.fspath(src), os.fspath(dst))
-            n += 1
+            done.append((src, dst))
         except OSError as e:
             errors.append(f"{src}\n  -> {dst}\n  {e}")
-    return n, errors
+    return len(done), errors, done
 
 
-def apply_jpg_moves(moves: list[tuple[Path, Path]]) -> tuple[int, list[str]]:
+def apply_jpg_moves(moves: list[tuple[Path, Path]]) -> tuple[int, list[str], list[tuple[Path, Path]]]:
     """Returns (success_count, error_messages). Removes each file from source after move."""
     return _apply_file_pairs(moves, copy=False)
 
@@ -1023,7 +1048,7 @@ def scan_copy_transfer(
         list_missing=False,
     )
 
-def apply_copy_transfer(copies: list[tuple[Path, Path]]) -> tuple[int, list[str]]:
+def apply_copy_transfer(copies: list[tuple[Path, Path]]) -> tuple[int, list[str], list[tuple[Path, Path]]]:
     return _apply_file_pairs(copies, copy=True)
 
 
@@ -1169,22 +1194,22 @@ def format_preview_copy_transfer(
 
 def _cli_apply_items(
     action: str, items: list[tuple[Path, Path]]
-) -> tuple[int, list[str], int]:
-    """Run apply for action; return (success_count, errors, exit_code)."""
+) -> tuple[list[tuple[Path, Path]], list[str], int]:
+    """Run apply for action; return (pairs that were done, errors, exit_code)."""
     if not items:
         print("Nothing to do.")
-        return 0, [], 0
-    if action in ("mark", "title-strip", "bracket-tag"):
-        n, errors, _ = apply_renames(items)
+        return [], [], 0
+    if action in ("mark", "title-strip", "bracket-tag", "bracket-untag"):
+        n, errors, done = apply_renames(items)
         print(f"Renamed {n} file(s).")
-        return n, errors, 1 if errors else 0
+        return done, errors, 1 if errors else 0
     if action == "jpg-move":
-        n, errors = apply_jpg_moves(items)
+        n, errors, done = apply_jpg_moves(items)
         print(f"Moved {n} .jpg file(s).")
-        return n, errors, 1 if errors else 0
-    n, errors = apply_copy_transfer(items)
+        return done, errors, 1 if errors else 0
+    n, errors, done = apply_copy_transfer(items)
     print(f"Copied {n} video file(s).")
-    return n, errors, 1 if errors else 0
+    return done, errors, 1 if errors else 0
 
 
 def _cli_scan_and_format(
@@ -1233,6 +1258,16 @@ def _cli_scan_and_format(
             ),
             None,
         )
+    if action == "bracket-untag":
+        result = scan_bracket_tag_remove_all(src_r, only=only)
+        return (
+            result,
+            format_preview_rename(
+                result, only, "Files to rename (remove all […] tags):\n", "no bracket tags / no change",
+                collision_basename_only=False,
+            ),
+            None,
+        )
     if action == "jpg-move":
         result = scan_jpg_moves(src_r, tgt_r, only=only)
         return result, format_preview_jpg(result, only), None
@@ -1254,7 +1289,7 @@ def _cli_scan_and_format(
 def _cli_planned_items(action: str, result: object) -> list[tuple[Path, Path]]:
     if action == "mark":
         return result.planned  # type: ignore[attr-defined]
-    if action in ("title-strip", "bracket-tag"):
+    if action in ("title-strip", "bracket-tag", "bracket-untag"):
         return result.planned  # type: ignore[attr-defined]
     if action == "jpg-move":
         return result.moves  # type: ignore[attr-defined]
@@ -1359,7 +1394,7 @@ def run_cli(argv: list[str]) -> int:
         saved_src, args.source, args.only_list, args.only_file
     )
 
-    if args.action in ("bracket-tag", "title-strip"):
+    if args.action in ("bracket-tag", "bracket-untag", "title-strip"):
         work, err = resolve_bracket_work_paths(src_s)
     else:
         work, err = resolve_work_paths(src_s, tgt_s)
@@ -1387,9 +1422,13 @@ def run_cli(argv: list[str]) -> int:
         if do_preview and preview_text:
             print(preview_text.rstrip("\n"))
         if do_apply:
-            _, errors, code = _cli_apply_items(
+            done, errors, code = _cli_apply_items(
                 args.action, _cli_planned_items(args.action, result)
             )
+            outcome = JobReport(not errors, f"{ACTION_TITLES[args.action]}: {len(done)} done"
+                                + (f", {len(errors)} failed" if errors else ""))
+            outcome.record(args.action, done)
+            report("OrganizeFiles", ACTION_TITLES[args.action], outcome, src_s.splitlines())
             if errors:
                 print(_cli_format_errors(errors), file=sys.stderr)
             if code:

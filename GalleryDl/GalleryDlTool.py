@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "Shared"))
+from launching import arguments, utf8_output  # noqa: E402
 
 if __name__ == "__main__":
-    if sys.platform == "win32":
-        for stream in (sys.stdout, sys.stderr):
-            if stream is not None and hasattr(stream, "reconfigure"):
-                try:
-                    stream.reconfigure(encoding="utf-8")
-                except (OSError, ValueError):
-                    pass
+    utf8_output()
+    args = arguments("Pinterest scraper. --repeat scrapes the board chosen last.").parse_args()
+    if args.repeat:
+        from gallerydl_logic import run_repeat
+
+        raise SystemExit(run_repeat())
     from gallerydl_gui import run_gui
 
     run_gui()

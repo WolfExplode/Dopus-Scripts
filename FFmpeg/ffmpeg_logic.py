@@ -26,6 +26,7 @@ from motion_photo import (
 _REPO_SHARED = Path(__file__).resolve().parent.parent / "Shared"
 if _REPO_SHARED.is_dir() and str(_REPO_SHARED) not in sys.path:
     sys.path.insert(0, str(_REPO_SHARED))
+from launching import arguments, free_path, remember, report
 from recycle_delete import safe_delete as _safe_delete
 
 OutputSink = Callable[[str, bool], None]
@@ -63,6 +64,8 @@ LAST_ACTIONS = (
     "rotatecw", "rotateccw", "fliph", "flipv", "trimstart", "framesample", "motionsplit", "motioncombine",
 )
 DEFAULT_LAST_ACTION = "convert"
+# These leave the originals alone, so what they make can be thrown away again.
+NEW_FILE_ACTIONS = {"convert", "splitch", "mergevid", "framesample", "motionsplit", "motioncombine"}
 
 MERGE_CONTAINERS: tuple[str, ...] = ("auto", ".mp4", ".mkv")
 MONO_CHANNELS: tuple[str, ...] = ("auto", "1", "2", "3", "4", "5", "6", "7", "8")
@@ -109,6 +112,8 @@ class ActionResult:
     ok: bool
     summary: str
     log: list[str] = field(default_factory=list)
+    files: list[Path] = field(default_factory=list)  # see launching.report
+    made: list[Path] = field(default_factory=list)
 
 
 @dataclass
@@ -432,7 +437,7 @@ def _cleanup_incomplete_job_outputs() -> None:
     for path, done in list(_job_outputs.items()):
         if not done:
             _safe_delete(path)
-    _job_outputs.clear()
+            _job_outputs.pop(path, None)
 
 
 def _finish_job_outputs(outputs: list[Path], rc: int) -> None:
@@ -2416,7 +2421,7 @@ def run_merge_videos(
     has_audio = [bool(info.audio_codec) for info in infos]
 
     ext = container if container in (".mp4", ".mkv") else file_ext_lower(paths[0].name)
-    out_path = paths[0].parent / f"output{ext}"
+    out_path = free_path(paths[0].parent / f"output{ext}")
     meta_path = Path(os.environ.get("TEMP", ".")) / f"DOpus_ffmpeg_merge_{time.time_ns()}.ffmeta"
     register_temp_path(meta_path)
 
@@ -2669,7 +2674,7 @@ def frame_sample_output_path(vid: Path) -> Path:
     out = vid.parent / f"{vid.stem}_frames.mp4"
     if os.path.normcase(os.fspath(out)) == os.path.normcase(os.fspath(vid)):
         out = vid.parent / f"{vid.stem}_timelapse.mp4"
-    return out
+    return free_path(out)
 
 
 def run_frame_sample(
@@ -2772,6 +2777,8 @@ def run_motion_photos(paths: list[Path], *, combine: bool) -> ActionResult:
             log.append(f"{path.name}: {exc}")
             continue
         succeeded += 1
+        for output in outputs:
+            complete_job_output(output)
         log.append(f"{verb} {path.name} → " + ", ".join(output.name for output in outputs))
     return ActionResult(succeeded == len(targets), f"{verb} {succeeded} of {len(targets)} Motion Photo(s).", log)
 
@@ -2893,7 +2900,11 @@ def run_action(
 ) -> ActionResult:
     begin_job(on_output=on_output)
     try:
-        return _run_action_impl(action, paths, settings)
+        result = _run_action_impl(action, paths, settings)
+        temp = Path(os.environ.get("TEMP", "."))
+        result.files = [p for p, done in _job_outputs.items() if done and not (p.parent == temp and p.name.startswith("DOpus_"))]
+        result.made = result.files if action in NEW_FILE_ACTIONS else []
+        return result
     finally:
         global _output_sink
         _output_sink = None
@@ -2947,14 +2958,8 @@ def _run_action_impl(
 
 
 def run_cli(argv: list[str]) -> int:
-    import argparse
-
-    parser = argparse.ArgumentParser(description="FFmpeg tool (GUI and CLI).")
-    parser.add_argument("--gui", action="store_true", help="Open the GUI.")
-    parser.add_argument("--repeat", action="store_true", help="Run last saved action.")
+    parser = arguments("FFmpeg tool (GUI and CLI).")
     parser.add_argument("--action", choices=LAST_ACTIONS, help="Action to run.")
-    parser.add_argument("--only-list", metavar="FILE", help="UTF-8 file, one path per line.")
-    parser.add_argument("--only-file", action="append", default=[], metavar="PATH")
     parser.add_argument("--section", metavar="NAME", help="GUI page to open (e.g. timelapse).")
     args = parser.parse_args(argv)
 
@@ -2966,9 +2971,7 @@ def run_cli(argv: list[str]) -> int:
     if args.action:
         paths = paths_from_only_list(args.only_list, args.only_file)
         if not paths:
-            paths = parse_file_paths(settings.files_text)
-        if not paths:
-            print("No files to process.", file=sys.stderr)
+            print("Select the files first.", file=sys.stderr)
             return 2
         from console_out import ConsoleOut
 
@@ -2980,6 +2983,8 @@ def run_cli(argv: list[str]) -> int:
             out.emit(text, replace_last)
 
         result = run_action(args.action, paths, settings, on_output=on_output)
+        if not args.repeat:
+            remember(CONFIG_DIR, args.action)
         settings.last_action = args.action
         config_save_settings(settings, last_action=args.action)
         for line in result.log or []:
@@ -2987,6 +2992,7 @@ def run_cli(argv: list[str]) -> int:
                 out.emit(line)
         out.emit(result.summary, tone="ok" if result.ok else "error")
         out.end()
+        report("FFmpegTool", f"ffmpeg: {args.action}", result, paths)
         return 0 if result.ok else 1
 
     from ffmpeg_gui import run_gui

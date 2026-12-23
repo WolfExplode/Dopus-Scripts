@@ -34,6 +34,8 @@ from converter_logic import (
     validate_settings,
 )
 
+from launching import remember
+
 import uikit as ui
 from uikit import icons
 
@@ -103,11 +105,22 @@ class ConverterWindow(ui.ToolWindow):
         self.add_page("tools", "Encoders", icons.SETTINGS, self._build_tools(), overline="Program folders",
                       show_inputs=False)
 
-        if tab_folder:
-            name = Path(tab_folder).name or tab_folder
-            self.add_rail_note(ui.RailNote("Opus folder", f"With an empty list, every image in “{name}” is used."))
+        self.folder_note = ui.RailNote("Current folder", "")
+        self.add_rail_note(self.folder_note)
+        self._set_folder(tab_folder)
         self.on_close = self._save
+        self.on_receive = self._take
         self._sync_format()
+
+    def _set_folder(self, folder: str) -> None:
+        self._tab_folder = folder
+        self.folder_note.set_text(f"With an empty list, every image in “{Path(folder).name or folder}” is used.")
+        self.folder_note.setVisible(bool(folder))
+
+    def _take(self, message: dict) -> None:
+        self._set_folder("" if message["paths"] else message["folder"])
+        if message["paths"]:
+            self.files.set_paths(message["paths"])
 
     # ── pages ──────────────────────────────────────────────────────────────
     def _build_convert(self):
@@ -212,6 +225,7 @@ class ConverterWindow(ui.ToolWindow):
             resize_height=str(self.height.value()) if self.height.value() else "",
             resize_preserve_aspect=self.keep_aspect.isChecked(),
             files_text=self.files.text(),
+            last_action=self.settings.last_action,
         )
 
     # ── running ────────────────────────────────────────────────────────────
@@ -228,15 +242,18 @@ class ConverterWindow(ui.ToolWindow):
         if not paths_text and not self._tab_folder:
             self.toast("Add images first")
             return
+        settings.last_action = verb.lower()
         self.settings = settings
         config_save_settings(settings)
         tab = self._tab_folder or None
         target = OUTPUT_FORMATS[settings.output_format]["label"] if verb == "Convert" else "custom size"
+        remember(CONFIG_DIR, f"{verb} to {target}")
         self.jobs.start(
             f"{verb} → {target}",
             lambda emit: run(paths_text, settings, tab_folder=tab, on_output=emit),
             cancel=cancel_running_jobs,
             on_done=self._on_done,
+            inputs=paths_text.splitlines(),
         )
 
     def _on_done(self, result) -> None:

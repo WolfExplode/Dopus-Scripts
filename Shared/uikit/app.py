@@ -12,11 +12,17 @@ from PySide6.QtWidgets import QApplication, QWidget
 from .theme import BODY_FONT, ICON_FONT, Palette, build_qss
 
 _palette: Palette = Palette()
+_tool_id = ""
 
 
 def palette() -> Palette:
     """Palette of the running app (accent included)."""
     return _palette
+
+
+def tool_id() -> str:
+    """The name the running tool goes by, for its taskbar group, pipe and results."""
+    return _tool_id
 
 
 def create_app(app_id: str, accent: str) -> QApplication:
@@ -25,7 +31,8 @@ def create_app(app_id: str, accent: str) -> QApplication:
     app_id groups the tool's windows on the taskbar under its own icon instead of
     under python.exe.
     """
-    global _palette
+    global _palette, _tool_id
+    _tool_id = app_id
     _palette = Palette(accent=accent)
 
     if sys.platform == "win32":
